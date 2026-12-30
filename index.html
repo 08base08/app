@@ -1,0 +1,45 @@
+<!DOCTYPE html>
+<!-- Zahlzeit-Fassung 2 -->
+<html lang="de-CH" translate="no">
+<head>
+  <meta charset="utf-8">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src https://api.github.com; manifest-src 'self'; worker-src 'self'; form-action 'none'; base-uri 'none'">
+  <meta name="referrer" content="no-referrer">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-title" content="Zahlzeit">
+  <meta name="format-detection" content="telephone=no">
+  <title>Zahlzeit</title>
+  <link rel="manifest" href="manifest.webmanifest">
+  <link rel="icon" href="symbol.png">
+  <link rel="apple-touch-icon" href="symbol.png">
+  <link rel="stylesheet" href="stil.css">
+  <script type="module" src="app.js"></script>
+</head>
+<body>
+  <div id="neuerung" class="neuerung" role="status" hidden></div>
+
+  <main id="sperre" class="sperre">
+    <h1>Zahlzeit</h1>
+    <noscript>Zahlzeit braucht JavaScript. Bitte im Browser einschalten.</noscript>
+  </main>
+
+  <div id="app" hidden>
+    <header class="kopf">
+      <span class="marke">Zahlzeit</span>
+      <div class="monatswahl">
+        <button type="button" id="monat-zurueck" aria-label="Vorheriger Monat">‹</button>
+        <button type="button" id="monat-text" title="Zum laufenden Monat"></button>
+        <button type="button" id="monat-vor" aria-label="Nächster Monat">›</button>
+      </div>
+      <button type="button" id="sperren">Sperren</button>
+    </header>
+    <main id="inhalt"></main>
+    <nav id="navigation" aria-label="Bereiche"></nav>
+  </div>
+
+  <dialog id="dialog" aria-labelledby="dialog-titel"></dialog>
+  <div id="meldung" role="status"></div>
+</body>
+</html>

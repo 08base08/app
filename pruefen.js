@@ -1,0 +1,1227 @@
+// Zahlzeit-Fassung 2
+// Rechnet die Punkte unter «Fertig, wenn» im Browser nach, mit erfundenen Daten.
+// Gespeichert wird nur in einer eigenen Testdatenbank, die danach gelöscht wird.
+
+import {
+  EingabeFehler, aktive, auswertung, bezahleRechnung, budgetStand, faelligkeit, folgeZustand,
+  formatBetrag, leereDaten, leseBetrag, loescheBuchung, loescheRechnung, monatsStand,
+  nimmZahlungZurueck, pruefeDaten, speichereBuchung, speichereBudget, speichereRechnung, uebernehmeVormonat, vorschau,
+} from './rechnen.js';
+import {
+  DURCHGAENGE, TresorFehler, entschluessle, leseSicherung, neuerTresor, oeffne, schreibeSicherung,
+  verschluessle,
+} from './tresor.js';
+import { KonfliktFehler, ZugangFehler, neueWarteschlange, neuerSpeicher } from './speicher.js';
+import {
+  ersetzeDurchSicherung, haltAbgleichAn, holeErsetzten, rechnungsKarte, richtePruefungEin, sichere,
+  sicherungsMeldung, zeigeDialog,
+} from './app.js';
+import { fuehreZusammen, gleicherBestand } from './zusammenfuehren.js';
+import {
+  gitSha, gleicheAb, leseZugang, neuesGithub, oeffneOnline, waehleStand,
+} from './abgleich.js';
+
+const ZEIT = '2026-12-30T08:00:00.000Z';
+const HEUTE = '2026-12-30';
+const PASSWORT = 'erfundenes Passwort 1';
+const SCHLUESSEL = 'erfundenerZugang1';
+
+let naechsteId = 0;
+const werk = { zeit: ZEIT, neueId: () => `test-${naechsteId += 1}` };
+
+let anzahl = 0;
+let anzahlOk = 0;
+
+function zeile(punkt, ok, soll, ist) {
+  anzahl += 1;
+  if (ok) anzahlOk += 1;
+  const tr = document.createElement('tr');
+  for (const text of [punkt, ok ? 'ok' : 'Fehler', soll, ist]) {
+    const td = document.createElement('td');
+    td.textContent = text;
+    tr.append(td);
+  }
+  tr.children[1].className = ok ? 'ok' : 'fehler';
+  document.getElementById('ergebnisse').append(tr);
+}
+
+function gleich(punkt, ist, soll) {
+  const [istText, sollText] = [ist, soll].map((w) => (typeof w === 'string' ? w : JSON.stringify(w)));
+  zeile(punkt, istText === sollText, sollText, istText);
+}
+
+// Erwartet, dass «arbeit» mit einem Fehler der genannten Art abbricht.
+async function abgelehnt(punkt, arbeit, art) {
+  try {
+    await arbeit();
+    zeile(punkt, false, 'abgelehnt', 'angenommen');
+  } catch (fehler) {
+    zeile(punkt, fehler instanceof art, 'abgelehnt', `abgelehnt: ${fehler.message}`);
+  }
+}
+
+// ---------- Erfundene Daten ----------
+
+function buchung(daten, art, kategorie, betrag, datum = '2026-12-10') {
+  return speichereBuchung(daten, { art, haendler: `Test ${kategorie}`, betrag, datum, kategorie, notiz: '' }, null, werk);
+}
+
+function rechnung(daten, betrag, faellig, wiederholung = 'keine', empfaenger = 'Muster AG') {
+  return speichereRechnung(daten, {
+    empfaenger, betrag, faellig, kategorie: 'Sonstiges', notiz: '', wiederholung,
+  }, null, werk);
+}
+
+function betraege(daten, monat = '2026-12', heute = HEUTE) {
+  const s = monatsStand(daten, monat, heute);
+  return [s.einnahmen, s.ausgaben, s.offen, s.ueberschuss].map(formatBetrag).join(' | ');
+}
+
+const offeneDaten = (daten) => aktive(daten.rechnungen)
+  .filter((r) => !r.bezahltAm).map((r) => r.faellig).sort();
+
+// ---------- Prüfungen ----------
+
+function pruefeUeberschuss() {
+  const daten = leereDaten(ZEIT);
+  buchung(daten, 'einnahme', 'Einkommen', '6500');
+  buchung(daten, 'ausgabe', 'Wohnen', '2300');
+  rechnung(daten, '1000', '2026-12-31');
+  const kleine = rechnung(daten, '200', '2026-12-31');
+  gleich('Überschuss: Einnahmen, Ausgaben, offen, Überschuss', betraege(daten),
+    'CHF 6’500.00 | CHF 2’300.00 | CHF 1’200.00 | CHF 3’000.00');
+  bezahleRechnung(daten, kleine.id, HEUTE, werk);
+  gleich('Nach dem Bezahlen von 200 bleibt der Überschuss', betraege(daten),
+    'CHF 6’500.00 | CHF 2’500.00 | CHF 1’000.00 | CHF 3’000.00');
+  buchung(daten, 'ausgabe', 'Umbuchungen', '1000');
+  buchung(daten, 'einnahme', 'Umbuchungen', '1000');
+  gleich('Umbuchungen von 1’000 ändern nichts', betraege(daten),
+    'CHF 6’500.00 | CHF 2’500.00 | CHF 1’000.00 | CHF 3’000.00');
+}
+
+async function pruefeBudget() {
+  const daten = leereDaten(ZEIT);
+  const vorgabe = [
+    ['Lebensmittel', '800', '620'], ['Shopping', '400', '450'],
+    ['Freizeit', '500', '320'], ['Mobilität', '700', '550'],
+  ];
+  for (const [kategorie, grenze, verbraucht] of vorgabe) {
+    speichereBudget(daten, { monat: '2026-12', kategorie, betrag: grenze }, null, werk);
+    buchung(daten, 'ausgabe', kategorie, verbraucht);
+  }
+  buchung(daten, 'ausgabe', 'Wohnen', '999');
+  const { zeilen, verbleibend } = budgetStand(daten, '2026-12');
+  const finde = (kategorie) => zeilen.find((z) => z.kategorie === kategorie);
+  gleich('Budget: verfügbar je Kategorie',
+    vorgabe.map(([k]) => `${k} ${formatBetrag(finde(k).verfuegbar)}`).join(', '),
+    'Lebensmittel CHF 180.00, Shopping CHF −50.00, Freizeit CHF 180.00, Mobilität CHF 150.00');
+  gleich('Budget: verbleibend insgesamt', formatBetrag(verbleibend), 'CHF 460.00');
+  gleich('Budget: überschritten',
+    zeilen.filter((z) => z.ueberschritten).map((z) => z.kategorie), ['Shopping']);
+  await abgelehnt('Neues Budget ersetzt kein vorhandenes', () => speichereBudget(
+    daten, { monat: '2026-12', kategorie: 'Shopping', betrag: '500' }, null, werk,
+  ), EingabeFehler);
+  const shoppingGrenzen = () => budgetStand(daten, '2026-12').zeilen
+    .filter((z) => z.kategorie === 'Shopping').map((z) => formatBetrag(z.grenze));
+  gleich('Vorhandenes Budget bleibt danach unverändert', shoppingGrenzen(), ['CHF 400.00']);
+  speichereBudget(daten, { betrag: '450' }, finde('Shopping').id, werk);
+  gleich('Budget ändern setzt die neue Grenze', shoppingGrenzen(), ['CHF 450.00']);
+  speichereBudget(daten, { monat: '2027-01', kategorie: 'Freizeit', betrag: '100' }, null, werk);
+  gleich('Budget des Vormonats: ergänzt nur fehlende', uebernehmeVormonat(daten, '2027-01', werk), 3);
+  gleich('Budget des Vormonats: vorhandenes bleibt',
+    formatBetrag(budgetStand(daten, '2027-01').zeilen.find((z) => z.kategorie === 'Freizeit').grenze),
+    'CHF 100.00');
+}
+
+function pruefeAuswertung() {
+  const daten = leereDaten(ZEIT);
+  for (const [kategorie, betrag] of [
+    ['Wohnen', '1800'], ['Lebensmittel', '750'], ['Mobilität', '700'], ['Versicherungen', '600'],
+    ['Shopping', '450'], ['Freizeit', '400'], ['Sonstiges', '300'],
+  ]) buchung(daten, 'ausgabe', kategorie, betrag);
+  const { gesamt, gruppen } = auswertung(daten, '2026-12', 'kategorie');
+  gleich('Auswertung: Summe', formatBetrag(gesamt), 'CHF 5’000.00');
+  gleich('Auswertung: Anteile', gruppen.map((g) => `${g.name} ${g.anteil}`).join(', '),
+    'Wohnen 36 %, Lebensmittel 15 %, Mobilität 14 %, Versicherungen 12 %, Shopping 9 %, Freizeit 8 %, Sonstiges 6 %');
+}
+
+function pruefeFaelligkeit() {
+  for (const [datum, soll] of [
+    ['2026-12-29', 'überfällig'], ['2026-12-30', 'nächste sieben Tage'],
+    ['2027-01-06', 'nächste sieben Tage'], ['2027-01-07', 'weder noch'],
+  ]) {
+    const daten = leereDaten(ZEIT);
+    rechnung(daten, '10', datum);
+    const stand = monatsStand(daten, '2026-12', HEUTE);
+    // Zählt eine Rechnung in beiden Gruppen, stehen beide im Ergebnis.
+    const gruppen = [];
+    if (stand.anzahlUeberfaellig) gruppen.push('überfällig');
+    if (stand.anzahlBaldFaellig) gruppen.push('nächste sieben Tage');
+    gleich(`Heute 30.12.2026, fällig ${datum}`, gruppen.join(' und ') || 'weder noch', soll);
+  }
+  const daten = leereDaten(ZEIT);
+  rechnung(daten, '10', HEUTE);
+  gleich('Nach Mitternacht: fällig am 30.12. ist am 31.12. überfällig, nicht mehr bald fällig',
+    [HEUTE, '2026-12-31'].map((tag) => monatsStand(daten, '2026-12', tag))
+      .map((s) => [s.anzahlUeberfaellig, s.anzahlBaldFaellig]), [[0, 1], [1, 0]]);
+  const folgen = (start, wiederholung, bis) => Array.from({ length: bis },
+    (_, i) => faelligkeit(start, wiederholung, i + 1));
+  gleich('Monatlich ab 31.01.2027', folgen('2027-01-31', 'monatlich', 2), ['2027-02-28', '2027-03-31']);
+  gleich('Vierteljährlich ab 30.11.2026', folgen('2026-11-30', 'vierteljaehrlich', 2),
+    ['2027-02-28', '2027-05-30']);
+  gleich('Jährlich ab 29.02.2028', folgen('2028-02-29', 'jaehrlich', 1), ['2029-02-28']);
+}
+
+async function pruefeBetraege() {
+  gleich('1’234.50 in Rappen', leseBetrag('1’234.50'), 123450);
+  gleich('1\'234.50 in Rappen', leseBetrag('1\'234.50'), 123450);
+  gleich('1234.5 in Rappen', leseBetrag('1234.5'), 123450);
+  gleich('0.1 plus 0.2 in Rappen', leseBetrag('0.1') + leseBetrag('0.2'), 30);
+  gleich('Anzeige von 123450 Rappen', formatBetrag(123450), 'CHF 1’234.50');
+  for (const text of ['', 'abc', '-5', '−5', '1.234', '12,50', '1’23', '0']) {
+    await abgelehnt(`Eingabe «${text}»`, () => leseBetrag(text), EingabeFehler);
+  }
+}
+
+async function pruefeWiederholung() {
+  const daten = leereDaten(ZEIT);
+  const erste = rechnung(daten, '100', '2027-01-31', 'monatlich');
+  bezahleRechnung(daten, erste.id, '2027-01-31', werk);
+  gleich('Bezahlen ergibt genau eine nächste Rechnung', offeneDaten(daten), ['2027-02-28']);
+  nimmZahlungZurueck(daten, erste.id, werk);
+  gleich('Zurücknehmen entfernt Folgerechnung', offeneDaten(daten), ['2027-01-31']);
+  gleich('Zurücknehmen entfernt Ausgabe', aktive(daten.buchungen).length, 0);
+  bezahleRechnung(daten, erste.id, '2027-01-31', werk);
+  gleich('Erneutes Bezahlen ergibt keine doppelte', offeneDaten(daten), ['2027-02-28']);
+  await abgelehnt('Zweimal bezahlen', () => bezahleRechnung(daten, erste.id, HEUTE, werk), EingabeFehler);
+
+  const zweite = aktive(daten.rechnungen).find((r) => !r.bezahltAm);
+  bezahleRechnung(daten, zweite.id, '2027-02-28', werk);
+  gleich('Der 31. bleibt der Anker', offeneDaten(daten), ['2027-03-31']);
+  await abgelehnt('Zurücknehmen bei bezahlter Folgerechnung',
+    () => nimmZahlungZurueck(daten, erste.id, werk), EingabeFehler);
+
+  const dritte = aktive(daten.rechnungen).find((r) => !r.bezahltAm);
+  speichereRechnung(daten, { ...dritte, betrag: '120' }, dritte.id, werk);
+  gleich('Bearbeitete Folgerechnung wird erkannt', folgeZustand(daten, zweite.id), 'bearbeitet');
+  await abgelehnt('Bearbeitete Folgerechnung nicht ohne Rückfrage entfernen',
+    () => nimmZahlungZurueck(daten, zweite.id, werk), EingabeFehler);
+
+  speichereRechnung(daten, { ...erste, betrag: '105' }, erste.id, werk);
+  gleich('Bezahlte Rechnung ändern ändert ihre Ausgabe',
+    formatBetrag(daten.buchungen.find((b) => b.id === erste.buchungId).betrag), 'CHF 105.00');
+  const { buchungId } = erste;
+  loescheRechnung(daten, erste.id, werk);
+  gleich('Gelöscht: nur ID, Zeitpunkt und Kennzeichen bleiben',
+    [daten.rechnungen.find((r) => r.id === erste.id), daten.buchungen.find((b) => b.id === buchungId)]
+      .map((satz) => Object.keys(satz).sort().join()),
+    ['geaendert,geloescht,id', 'geaendert,geloescht,id']);
+}
+
+// Januar und Februar bezahlt, Februar gelöscht, Januar zurückgenommen.
+function pruefeLoeschenInReihe() {
+  const daten = leereDaten(ZEIT);
+  const januar = rechnung(daten, '100', '2027-01-31', 'monatlich');
+  bezahleRechnung(daten, januar.id, '2027-01-31', werk);
+  const februarId = januar.folgeId;
+  bezahleRechnung(daten, februarId, '2027-02-28', werk);
+  loescheRechnung(daten, februarId, werk);
+  gleich('Löschen in der Reihe: März bleibt offen', offeneDaten(daten), ['2027-03-31']);
+  gleich('Löschen in der Reihe: Datenbestand bleibt gültig', pruefeDaten(daten) === daten, true);
+  nimmZahlungZurueck(daten, januar.id, werk);
+  gleich('Danach Januar zurücknehmen: nur Januar ist offen', offeneDaten(daten), ['2027-01-31']);
+  const maerz = monatsStand(daten, '2027-03', HEUTE);
+  gleich('Danach zählt der März nur einmal', formatBetrag(maerz.offen + maerz.vorschau), 'CHF 100.00');
+  const februar = monatsStand(daten, '2027-02', HEUTE);
+  gleich('Danach zählt der gelöschte Februar nicht mehr',
+    formatBetrag(februar.offen + februar.vorschau), 'CHF 0.00');
+  gleich('Danach bleibt der Datenbestand gültig', pruefeDaten(daten) === daten, true);
+  bezahleRechnung(daten, januar.id, '2027-01-31', werk);
+  gleich('Januar erneut bezahlt: März statt Februar entsteht', offeneDaten(daten), ['2027-03-31']);
+
+  // Zwei bezahlte Rechnungen gelöscht, in beiden Reihenfolgen.
+  for (const [punkt, reihenfolge] of [['Februar, dann März', [1, 2]], ['März, dann Februar', [2, 1]]]) {
+    const reihe = leereDaten(ZEIT);
+    const ids = [rechnung(reihe, '100', '2027-01-31', 'monatlich').id];
+    for (const tag of ['2027-01-31', '2027-02-28', '2027-03-31']) {
+      ids.push(bezahleRechnung(reihe, ids.at(-1), tag, werk).folgeId);
+    }
+    for (const stelle of reihenfolge) loescheRechnung(reihe, ids[stelle], werk);
+    nimmZahlungZurueck(reihe, ids[0], werk);
+    gleich(`Gelöscht ${punkt}: Vorschau erst ab April`,
+      ['2027-02', '2027-03', '2027-04'].flatMap((m) => vorschau(reihe, m, HEUTE).map((v) => v.faellig)),
+      ['2027-04-30']);
+    bezahleRechnung(reihe, ids[0], '2027-01-31', werk);
+    gleich(`Gelöscht ${punkt}: erneut bezahlt entsteht April`, offeneDaten(reihe), ['2027-04-30']);
+    gleich(`Gelöscht ${punkt}: Datenbestand gültig`, pruefeDaten(reihe) === reihe, true);
+  }
+}
+
+// Januar und Februar bezahlt, der offene März gelöscht: Die Reihe ist zu Ende.
+function pruefeBeendeteReihe() {
+  const daten = leereDaten(ZEIT);
+  const januar = rechnung(daten, '100', '2027-01-31', 'monatlich');
+  bezahleRechnung(daten, januar.id, '2027-01-31', werk);
+  const februar = daten.rechnungen.find((r) => r.id === januar.folgeId);
+  bezahleRechnung(daten, februar.id, '2027-02-28', werk);
+  loescheRechnung(daten, februar.folgeId, werk);
+  const vorschauTage = () => ['2027-02', '2027-03', '2027-04']
+    .flatMap((monat) => vorschau(daten, monat, HEUTE).map((v) => v.faellig));
+
+  nimmZahlungZurueck(daten, februar.id, werk);
+  gleich('Beendete Reihe, Februar zurückgenommen: nur Februar ist offen', offeneDaten(daten), ['2027-02-28']);
+  gleich('Beendete Reihe, Februar zurückgenommen: keine Vorschau', vorschauTage(), []);
+  gleich('Beendete Reihe, Februar zurückgenommen: Datenbestand gültig', pruefeDaten(daten) === daten, true);
+  bezahleRechnung(daten, februar.id, '2027-02-28', werk);
+  gleich('Beendete Reihe, Februar erneut bezahlt: keine Folgerechnung', offeneDaten(daten), []);
+  gleich('Beendete Reihe, Februar erneut bezahlt: Datenbestand gültig', pruefeDaten(daten) === daten, true);
+
+  nimmZahlungZurueck(daten, februar.id, werk);
+  nimmZahlungZurueck(daten, januar.id, werk);
+  gleich('Beendete Reihe, auch Januar zurückgenommen: beide je einmal offen',
+    offeneDaten(daten), ['2027-01-31', '2027-02-28']);
+  gleich('Beendete Reihe, auch Januar zurückgenommen: keine Vorschau', vorschauTage(), []);
+  bezahleRechnung(daten, januar.id, '2027-01-31', werk);
+  gleich('Beendete Reihe, Januar erneut bezahlt: Februar nicht doppelt', offeneDaten(daten), ['2027-02-28']);
+  gleich('Beendete Reihe, am Schluss: Datenbestand gültig', pruefeDaten(daten) === daten, true);
+}
+
+function pruefeKalenderende() {
+  const daten = leereDaten(ZEIT);
+  const letzte = rechnung(daten, '100', '2199-12-31', 'monatlich');
+  bezahleRechnung(daten, letzte.id, '2199-12-31', werk);
+  gleich('Ende des Kalenders 2199: keine Folgerechnung', offeneDaten(daten), []);
+  gleich('Ende des Kalenders 2199: Datenbestand bleibt gültig', pruefeDaten(daten) === daten, true);
+}
+
+async function pruefeDatenbestand() {
+  const daten = leereDaten(ZEIT);
+  const bezahlt = rechnung(daten, '200', '2026-12-31', 'monatlich');
+  bezahleRechnung(daten, bezahlt.id, HEUTE, werk);
+  speichereBudget(daten, { monat: '2026-12', kategorie: 'Freizeit', betrag: '100' }, null, werk);
+  gleich('Stimmiger Datenbestand wird angenommen', pruefeDaten(daten) === daten, true);
+  for (const [punkt, stoere] of [
+    ['Bezahlte Rechnung ohne Ausgabe', (d) => { d.buchungen = []; }],
+    ['Ausgabe mit anderem Betrag als ihre Rechnung', (d) => { d.buchungen[0].betrag = 1; }],
+    ['Ausgabe ohne ihre Rechnung', (d) => { d.rechnungen = []; }],
+    ['Offene Rechnung mit Ausgabe', (d) => { d.rechnungen[0].bezahltAm = null; }],
+    ['Folgerechnung fehlt', (d) => { d.rechnungen.pop(); }],
+    ['Fälligkeit passt nicht zur Reihe', (d) => { d.rechnungen[1].faellig = '2027-01-15'; }],
+    ['Zwei Budgets für dieselbe Kategorie', (d) => { d.budgets.push({ ...d.budgets[0], id: 'x' }); }],
+    ['Doppelte ID', (d) => { d.budgets.push({ ...d.budgets[0], monat: '2027-01' }); }],
+  ]) {
+    const kopie = structuredClone(daten);
+    stoere(kopie);
+    await abgelehnt(`Datenbestand: ${punkt}`, () => pruefeDaten(kopie), EingabeFehler);
+  }
+
+  // Je eine offene Rechnung und freie Buchung, damit nur der geänderte Wert stört.
+  const einfach = leereDaten(ZEIT);
+  rechnung(einfach, '200', '2026-12-31');
+  buchung(einfach, 'ausgabe', 'Freizeit', '20');
+  speichereBudget(einfach, { monat: '2026-12', kategorie: 'Freizeit', betrag: '0' }, null, werk);
+  gleich('Datenbestand: Budget 0 ist erlaubt', pruefeDaten(einfach) === einfach, true);
+  for (const [punkt, liste, feld, wert] of [
+    ['Rechnung mit Betrag 0', 'rechnungen', 'betrag', 0],
+    ['Rechnung ohne Empfänger', 'rechnungen', 'empfaenger', ''],
+    ['Empfänger nur aus Leerzeichen', 'rechnungen', 'empfaenger', '   '],
+    ['Ungültige Zahl gelöschter Rechnungen', 'rechnungen', 'uebersprungen', -1],
+    ['Buchung mit Betrag 0', 'buchungen', 'betrag', 0],
+    ['Buchung ohne Händler', 'buchungen', 'haendler', ''],
+    ['Händler nur aus Leerzeichen', 'buchungen', 'haendler', '   '],
+  ]) {
+    const kopie = structuredClone(einfach);
+    kopie[liste][0][feld] = wert;
+    await abgelehnt(`Datenbestand: ${punkt}`, () => pruefeDaten(kopie), EingabeFehler);
+  }
+
+  const riesig = leereDaten(ZEIT);
+  const vorlage = buchung(riesig, 'ausgabe', 'Wohnen', '999999999.99');
+  riesig.buchungen = Array.from({ length: 90073 }, (_, i) => ({ ...vorlage, id: `riesig-${i}` }));
+  await abgelehnt('Datenbestand: Summe zu gross für genaue Rappen', () => pruefeDaten(riesig), EingabeFehler);
+}
+
+async function pruefeSicherungsablauf() {
+  for (const [punkt, gesperrt, soll] of [
+    ['Sicherung: Datum erst nach dem Download', false, ['erstellt', 'heruntergeladen', 'Datum gemerkt']],
+    ['Sicherung: unterdessen gesperrt, kein Datum', true, ['erstellt']],
+  ]) {
+    const ablauf = [];
+    await sichere({
+      erstelle: async () => { ablauf.push('erstellt'); },
+      istGesperrt: () => gesperrt,
+      lade: () => { ablauf.push('heruntergeladen'); },
+      merkeDatum: async () => { ablauf.push('Datum gemerkt'); },
+    });
+    gleich(punkt, ablauf, soll);
+  }
+
+  // Der Speicher versagt beim Lesen oder beim Schreiben, oder ein anderes Fenster war schneller.
+  const voll = () => { throw new DOMException('Kein Platz', 'QuotaExceededError'); };
+  const versuche = async (pruefeStand, merkeDatum) => {
+    const dateien = [];
+    const ergebnis = await sichere({
+      pruefeStand, merkeDatum,
+      erstelle: async () => 'Sicherung', istGesperrt: () => false, lade: (text) => dateien.push(text),
+    }).catch((fehler) => ({ geladen: false, problem: fehler }));
+    return { ...ergebnis, dateien };
+  };
+  for (const [punkt, ergebnis] of [
+    ['Schreiben scheitert', await versuche(() => {}, voll)],
+    ['Lesen scheitert', await versuche(voll, () => {})],
+  ]) {
+    gleich(`Sicherung, ${punkt}: Datei entsteht trotzdem`, ergebnis.dateien, ['Sicherung']);
+    gleich(`Sicherung, ${punkt}: Meldung nennt das Problem`,
+      sicherungsMeldung(ergebnis.problem).includes('kann im Moment nichts speichern'), true);
+  }
+  const neuer = await versuche(() => { throw new KonfliktFehler(false); }, () => {});
+  gleich('Sicherung bei neuerem Stand im anderen Fenster: keine Datei', neuer.dateien, []);
+  gleich('Sicherung bei neuerem Stand im anderen Fenster: als Konflikt gemeldet',
+    neuer.problem instanceof KonfliktFehler, true);
+}
+
+async function pruefeWarteschlange() {
+  const schlange = neueWarteschlange();
+  const ablauf = [];
+  await Promise.all(['erste', 'zweite', 'dritte'].map((name) => schlange.reihe(async () => {
+    ablauf.push(`${name} beginnt`);
+    await Promise.resolve();
+    ablauf.push(`${name} fertig`);
+  })));
+  gleich('Eigene Änderungen ohne Konflikt laufen nacheinander', ablauf, [
+    'erste beginnt', 'erste fertig', 'zweite beginnt', 'zweite fertig', 'dritte beginnt', 'dritte fertig',
+  ]);
+
+  // Die erste stösst auf einen Konflikt und lädt den neuen Stand, die zweite wartet schon.
+  let angewendet = 0;
+  const erste = schlange.reihe(async () => {
+    schlange.neuGeladen();
+    throw new KonfliktFehler(false);
+  });
+  const zweite = schlange.reihe(async () => { angewendet += 1; });
+  await Promise.all([
+    abgelehnt('Änderung mit Konflikt', () => erste, KonfliktFehler),
+    abgelehnt('Wartende Änderung auf altem Stand', () => zweite, KonfliktFehler),
+  ]);
+  gleich('Wartende Änderung wurde nicht angewendet', angewendet, 0);
+  await schlange.reihe(async () => { angewendet += 1; });
+  gleich('Neue Änderung nach dem Konflikt geht wieder', angewendet, 1);
+}
+
+function pruefeVorschau() {
+  const daten = leereDaten(ZEIT);
+  const november = rechnung(daten, '100', '2026-11-30', 'monatlich');
+  const vorher = JSON.stringify(daten);
+  const tage = (monat) => vorschau(daten, monat, HEUTE).map((v) => v.faellig);
+  gleich('Vorschau im künftigen Monat', tage('2027-02'), ['2027-02-28']);
+  gleich('Vorschau im laufenden Monat bei offener Novemberrechnung', tage('2026-12'), ['2026-12-30']);
+  gleich('Überschuss zählt offene Rechnung und Vorschau je einmal', betraege(daten),
+    'CHF 0.00 | CHF 0.00 | CHF 100.00 | CHF −200.00');
+  const stand = monatsStand(daten, '2026-12', HEUTE);
+  gleich('Vorschau zählt nicht als überfällig oder bald fällig',
+    [stand.anzahlUeberfaellig, stand.anzahlBaldFaellig], [1, 0]);
+  gleich('Vorschau wird nicht gespeichert', JSON.stringify(daten) === vorher, true);
+  bezahleRechnung(daten, november.id, HEUTE, werk);
+  gleich('Nach dem Bezahlen: Dezember als echte Rechnung, keine Vorschau', betraege(daten),
+    'CHF 0.00 | CHF 100.00 | CHF 100.00 | CHF −200.00');
+  gleich('Nach dem Bezahlen: Januar weiterhin einmal', tage('2027-01'), ['2027-01-30']);
+}
+
+function mitGeaendertemByte(paket, feld) {
+  const bytes = paket[feld].slice();
+  bytes[0] ^= 1;
+  return { ...paket, [feld]: bytes };
+}
+
+async function pruefeTresor() {
+  const daten = leereDaten(ZEIT);
+  rechnung(daten, '200', '2026-12-31');
+  buchung(daten, 'ausgabe', 'Essen gehen', '45.50');
+  const tresor = await neuerTresor(PASSWORT);
+  const paket = await verschluessle(tresor, daten);
+  const geoeffnet = await oeffne(PASSWORT, paket);
+  gleich('Ver- und Entschlüsseln ergibt dieselben Daten', geoeffnet.daten, daten);
+  gleich('Durchgänge', paket.durchgaenge, 600000);
+  gleich('Verfahren', `${tresor.schluessel.algorithm.name} ${tresor.schluessel.algorithm.length}`, 'AES-GCM 256');
+  gleich('Schlüssel lässt sich nicht auslesen', tresor.schluessel.extractable, false);
+  gleich('Unverschlüsselt sind nur die erlaubten Angaben', Object.keys(paket).sort().join(),
+    'durchgaenge,inhalt,iv,salt,version');
+  await abgelehnt('Passwort mit 11 Zeichen', () => neuerTresor('12345678901'), TresorFehler);
+
+  const zweites = await verschluessle(tresor, daten);
+  gleich('Zweimal Speichern ergibt verschiedene IV', String(paket.iv) !== String(zweites.iv), true);
+
+  const speicher = neuerSpeicher('zahlzeit-pruefung');
+  await speicher.loesche();
+  try {
+    await speicher.schreibe(paket, null);
+    await abgelehnt('Falsches Passwort',
+      async () => oeffne('falsches Passwort 1', await speicher.lies()), TresorFehler);
+    for (const feld of ['inhalt', 'iv', 'salt']) {
+      await abgelehnt(`Verändertes Byte in ${feld}`,
+        async () => oeffne(PASSWORT, mitGeaendertemByte(await speicher.lies(), feld)), TresorFehler);
+    }
+    await abgelehnt('Veränderte Durchgänge',
+      () => oeffne(PASSWORT, { ...paket, durchgaenge: DURCHGAENGE + 1 }), TresorFehler);
+    gleich('Danach sind die gespeicherten Daten unverändert',
+      await entschluessle(tresor, await speicher.lies()), daten);
+
+    // Zwei Fenster haben denselben Stand gelesen, beide speichern.
+    await speicher.schreibe(zweites, paket.iv);
+    const drittes = await verschluessle(tresor, leereDaten(ZEIT));
+    await abgelehnt('Zweites Fenster mit altem Stand',
+      () => speicher.schreibe(drittes, paket.iv), KonfliktFehler);
+    const andererTresor = await neuerTresor('zweites Passwort 1');
+    const fremdes = await verschluessle(andererTresor, leereDaten(ZEIT));
+    await abgelehnt('Zweites Passwort über vorhandene Daten',
+      () => speicher.schreibe(fremdes, null), KonfliktFehler);
+    await abgelehnt('Neuerer Stand wird schon beim Lesen erkannt',
+      () => speicher.pruefeStand(paket.iv), KonfliktFehler);
+    await speicher.pruefeStand(zweites.iv);
+    gleich('Aktueller Stand gilt beim Lesen nicht als Konflikt, Daten bleiben lesbar',
+      await entschluessle(tresor, await speicher.lies()), daten);
+    gleich('Der Stand des ersten Fensters bleibt',
+      String((await speicher.lies()).iv), String(zweites.iv));
+  } finally {
+    await speicher.loesche();
+  }
+
+  const sicherung = await schreibeSicherung(tresor, daten);
+  gleich('Sicherung enthält «Muster AG» nicht lesbar', sicherung.includes('Muster'), false);
+  gleich('Sicherung lässt sich wieder einlesen',
+    pruefeDaten(await leseSicherung(sicherung, PASSWORT)), daten);
+  await abgelehnt('Sicherung mit falschem Passwort',
+    () => leseSicherung(sicherung, 'falsches Passwort 1'), TresorFehler);
+  await abgelehnt('Fremde Datei als Sicherung', () => leseSicherung('{"a":1}', PASSWORT), TresorFehler);
+  await abgelehnt('Ungültiger Datenbestand', () => pruefeDaten({ version: 1 }), EingabeFehler);
+}
+
+// Die gespeicherten Daten lassen sich nicht mehr öffnen, eine Sicherung ist vorhanden.
+async function pruefeWiederherstellung() {
+  const daten = leereDaten(ZEIT);
+  rechnung(daten, '200', '2026-12-31');
+  const tresor = await neuerTresor(PASSWORT);
+  const sicherung = await schreibeSicherung(tresor, daten);
+  const paket = await verschluessle(tresor, daten);
+  const speicher = neuerSpeicher('zahlzeit-pruefung');
+  for (const [punkt, beschaedigt] of [
+    ['ein Byte beschädigt', mitGeaendertemByte(paket, 'inhalt')],
+    ['IV fehlt', { ...paket, iv: undefined }],
+  ]) {
+    await speicher.loesche();
+    try {
+      await speicher.schreibe(beschaedigt, null);
+      const iv = beschaedigt.iv ?? '';
+      await abgelehnt(`Wiederherstellen, ${punkt}: Entsperren scheitert`,
+        async () => oeffne(PASSWORT, await speicher.lies()), TresorFehler);
+      await abgelehnt(`Wiederherstellen, ${punkt}: falsches Passwort der Sicherung`,
+        () => ersetzeDurchSicherung(speicher, sicherung, 'falsches Passwort 1', iv), TresorFehler);
+      await abgelehnt(`Wiederherstellen, ${punkt}: anderes Fenster war schneller`,
+        () => ersetzeDurchSicherung(speicher, sicherung, PASSWORT, new Uint8Array(12)), KonfliktFehler);
+      gleich(`Wiederherstellen, ${punkt}: bis dahin nichts ersetzt`,
+        String((await speicher.lies()).inhalt) === String(beschaedigt.inhalt), true);
+      await ersetzeDurchSicherung(speicher, sicherung, PASSWORT, iv);
+      gleich(`Wiederherstellen, ${punkt}: danach mit dem Passwort der Sicherung lesbar`,
+        (await oeffne(PASSWORT, await speicher.lies())).daten, daten);
+    } finally {
+      await speicher.loesche();
+    }
+  }
+}
+
+async function pruefeDialog() {
+  const dialog = document.getElementById('dialog');
+  const oeffneUndSpeichere = () => {
+    let beende;
+    const speichern = new Promise((erfuellt, gescheitert) => { beende = { erfuellt, gescheitert }; });
+    zeigeDialog({ titel: 'Probe', inhalt: [], loeschen: () => {}, beiOk: () => speichern });
+    dialog.querySelector('form').requestSubmit();
+    return beende;
+  };
+  const abbrechen = () => [...dialog.querySelectorAll('button')].find((k) => k.textContent === 'Abbrechen');
+  const warte = () => new Promise((erfuellt) => { setTimeout(erfuellt, 0); });
+  // Ergibt true, wenn die Seite das Schliessen verhindert.
+  const verhindert = (ziel, ereignis) => !ziel.dispatchEvent(ereignis);
+  const esc = () => new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true });
+
+  try {
+    const erstes = oeffneUndSpeichere();
+    gleich('Während des Speicherns sind alle Schaltflächen gesperrt',
+      [...dialog.querySelectorAll('button')].map((k) => k.disabled), [true, true, true]);
+    abbrechen().click();
+    gleich('Während des Speicherns schliesst Abbrechen nicht', dialog.open, true);
+    gleich('Während des Speicherns schliesst Esc nicht',
+      [verhindert(document.body, esc()), verhindert(dialog, new Event('cancel', { cancelable: true }))],
+      [true, true]);
+    erstes.erfuellt();
+    await warte();
+    gleich('Nach dem Speichern ist der Dialog zu', dialog.open, false);
+    gleich('Danach wirkt Esc wieder', verhindert(document.body, esc()), false);
+
+    const zweites = oeffneUndSpeichere();
+    zweites.gescheitert(new EingabeFehler('Probe'));
+    await warte();
+    gleich('Nach einem Fehler bleibt der Dialog offen', dialog.open, true);
+    abbrechen().click();
+    gleich('Nach einem Fehler geht Abbrechen wieder', dialog.open, false);
+  } finally {
+    if (dialog.open) dialog.close();
+  }
+}
+
+function pruefeAnzeige() {
+  const name = '<img src=x onerror=alert(1)>';
+  const karte = rechnungsKarte(rechnung(leereDaten(ZEIT), '10', HEUTE, 'keine', name), HEUTE);
+  document.getElementById('anzeige').append(karte);
+  gleich('Empfänger erscheint als Text', karte.querySelector('.name').textContent, name);
+  gleich('Daraus entsteht kein Bild', karte.querySelectorAll('img').length, 0);
+}
+
+// ---------- Mängel aus Etappe 1 ----------
+
+async function pruefeMaengel() {
+  const daten = leereDaten(ZEIT);
+  const januar = rechnung(daten, '100', '2027-01-31', 'monatlich');
+  const februarId = bezahleRechnung(daten, januar.id, '2027-01-31', werk).folgeId;
+  const maerzId = bezahleRechnung(daten, februarId, '2027-02-28', werk).folgeId;
+  bezahleRechnung(daten, maerzId, '2027-03-31', werk);
+  loescheRechnung(daten, maerzId, werk);
+  nimmZahlungZurueck(daten, februarId, werk);
+  nimmZahlungZurueck(daten, januar.id, werk);
+  gleich('Gelöschter März: nicht in der Vorschau',
+    ['2027-02', '2027-03', '2027-04'].flatMap((m) => vorschau(daten, m, HEUTE).map((v) => v.faellig)),
+    ['2027-02-28', '2027-04-30']);
+  const wiederFebruar = bezahleRechnung(daten, januar.id, '2027-01-31', werk).folgeId;
+  bezahleRechnung(daten, wiederFebruar, '2027-02-28', werk);
+  gleich('Gelöschter März: nach Januar und Februar folgt der 30.04.2027', offeneDaten(daten), ['2027-04-30']);
+  gleich('Gelöschter März: Datenbestand gültig', pruefeDaten(daten) === daten, true);
+
+  // So sah ein Bestand in Etappe 1 aus: Der Februar ist gelöscht, nur die Anzahl ist gemerkt.
+  const alt = leereDaten(ZEIT);
+  const alte = rechnung(alt, '100', '2027-01-31', 'monatlich');
+  alt.version = 1;
+  delete alt.ersetztAm;
+  delete alte.geloeschteNummern;
+  alte.uebersprungen = 1;
+  const tresor = await neuerTresor(PASSWORT);
+  const geoeffnet = pruefeDaten(await leseSicherung(await schreibeSicherung(tresor, alt), PASSWORT));
+  gleich('Bestand der Version 1 öffnet sich', [geoeffnet.version, offeneDaten(geoeffnet)], [2, ['2027-01-31']]);
+  bezahleRechnung(geoeffnet, alte.id, '2027-01-31', werk);
+  gleich('Bestand der Version 1: der gelöschte Februar kommt nicht zurück',
+    offeneDaten(geoeffnet), ['2027-03-31']);
+
+  const neue = leereDaten(ZEIT);
+  buchung(neue, 'ausgabe', 'Freizeit', '20');
+  const andererTresor = await neuerTresor('zweites Passwort 1');
+  const sicherung = await schreibeSicherung(andererTresor, neue);
+  const speicher = neuerSpeicher('zahlzeit-pruefung');
+  await speicher.loesche();
+  try {
+    const paket = await verschluessle(tresor, daten);
+    await speicher.schreibe(paket, null, { zugang: await verschluessle(tresor, { schluessel: SCHLUESSEL }) });
+    const ersetzt = await ersetzeDurchSicherung(speicher, sicherung, 'zweites Passwort 1', paket.iv);
+    gleich('Ersetzen auf dem Sperrbildschirm entfernt den Zugangsschlüssel', await speicher.lies('zugang'), null);
+    await abgelehnt('Ersetzten Bestand mit falschem Passwort zurückholen',
+      () => holeErsetzten(speicher, 'falsches Passwort 1', ersetzt.iv), TresorFehler);
+    const zurueck = await holeErsetzten(speicher, PASSWORT, ersetzt.iv);
+    gleich('Ersetzter Bestand lässt sich zurückholen',
+      (await oeffne(PASSWORT, await speicher.lies())).daten, daten);
+    await holeErsetzten(speicher, 'zweites Passwort 1', zurueck.iv);
+    gleich('Der andere Bestand bleibt dabei aufbewahrt',
+      (await oeffne('zweites Passwort 1', await speicher.lies())).daten, neue);
+  } finally {
+    await speicher.loesche();
+  }
+}
+
+// ---------- Zusammenführen ----------
+
+// Für Änderungen zu einer bestimmten Uhrzeit.
+const um = (uhrzeit) => ({ ...werk, zeit: `${HEUTE}T${uhrzeit}:00.000Z` });
+
+const ausgaben = (daten) => formatBetrag(monatsStand(daten, '2026-12', HEUTE).ausgaben);
+
+function zweiGeraete(vorbereiten = () => {}) {
+  const basis = leereDaten(ZEIT);
+  const eintrag = vorbereiten(basis);
+  return { basis, eintrag, a: structuredClone(basis), b: structuredClone(basis) };
+}
+
+// Führt in beiden Richtungen und nochmals zusammen, alles muss denselben Bestand ergeben.
+function vereine(punkt, a, b, basis) {
+  const ergebnis = fuehreZusammen(a, b, basis);
+  gleich(`${punkt}: A mit B ergibt dasselbe wie B mit A`,
+    gleicherBestand(ergebnis.daten, fuehreZusammen(b, a, basis).daten), true);
+  gleich(`${punkt}: nochmals ändert nichts`, [a, b, ergebnis.daten]
+    .every((s) => gleicherBestand(fuehreZusammen(ergebnis.daten, s).daten, ergebnis.daten)), true);
+  gleich(`${punkt}: Datenbestand gültig`, pruefeDaten(ergebnis.daten) === ergebnis.daten, true);
+  return ergebnis;
+}
+
+function pruefeZusammenfuehren() {
+  const monatliche = (daten) => rechnung(daten, '100', '2027-01-31', 'monatlich');
+
+  for (const [punkt, tagB] of [['am selben Tag', '2026-12-30'], ['an verschiedenen Tagen', '2026-12-31']]) {
+    const { a, b, basis, eintrag } = zweiGeraete(monatliche);
+    bezahleRechnung(a, eintrag.id, '2026-12-30', um('10:00'));
+    bezahleRechnung(b, eintrag.id, tagB, um('10:05'));
+    const { daten } = vereine(`Beide bezahlen ${punkt}`, a, b, basis);
+    gleich(`Beide bezahlen ${punkt}: genau eine Ausgabe`,
+      aktive(daten.buchungen).map((s) => `${formatBetrag(s.betrag)} ${s.datum}`), [`CHF 100.00 ${tagB}`]);
+    gleich(`Beide bezahlen ${punkt}: genau eine Folgerechnung`, offeneDaten(daten), ['2027-02-28']);
+  }
+
+  for (const [punkt, zeitA, zeitB, soll] of [
+    ['A löscht um 10:00, B ändert um 10:05', '10:00', '10:05', ['CHF 60.00']],
+    ['A löscht um 10:05, B ändert um 10:00', '10:05', '10:00', []],
+    ['Löschen und Ändern zur selben Zeit', '10:00', '10:00', []],
+  ]) {
+    const { a, b, basis, eintrag } = zweiGeraete((d) => buchung(d, 'ausgabe', 'Freizeit', '50'));
+    loescheBuchung(a, eintrag.id, um(zeitA));
+    speichereBuchung(b, { ...eintrag, betrag: '60' }, eintrag.id, um(zeitB));
+    const { daten, konflikte } = vereine(punkt, a, b, basis);
+    gleich(punkt, aktive(daten.buchungen).map((s) => formatBetrag(s.betrag)), soll);
+    gleich(`${punkt}: die Buchung wird genannt`, konflikte,
+      ['Buchung Test Freizeit vom 10.12.2026, CHF 60.00']);
+  }
+
+  {
+    const { a, b, basis } = zweiGeraete();
+    const lebensmittel = { monat: '2027-01', kategorie: 'Lebensmittel' };
+    speichereBudget(a, { ...lebensmittel, betrag: '800' }, null, um('10:00'));
+    speichereBudget(b, { ...lebensmittel, betrag: '700' }, null, um('10:05'));
+    const { daten } = vereine('Zwei Budgets', a, b, basis);
+    gleich('Zwei Budgets für dieselbe Kategorie: das neuere gilt',
+      aktive(daten.budgets).map((s) => formatBetrag(s.betrag)), ['CHF 700.00']);
+  }
+
+  {
+    const { a, b, basis, eintrag } = zweiGeraete(monatliche);
+    const februarId = bezahleRechnung(a, eintrag.id, HEUTE, um('10:00')).folgeId;
+    bezahleRechnung(a, februarId, HEUTE, um('10:01'));
+    bezahleRechnung(b, eintrag.id, HEUTE, um('10:05'));
+    const { daten } = vereine('A bezahlt Januar und Februar, B später nur Januar', a, b, basis);
+    gleich('A bezahlt Januar und Februar, B später nur Januar: beide Zahlungen bleiben',
+      [aktive(daten.buchungen).length, offeneDaten(daten)], [2, ['2027-03-31']]);
+  }
+
+  for (const [punkt, zeitA, zeitB, soll] of [
+    ['A nimmt Januar zurück, B bezahlt danach Februar', '10:00', '10:05', [2, ['2027-03-31']]],
+    ['B bezahlt Februar, A nimmt danach Januar zurück', '10:05', '10:00', [0, ['2027-01-31']]],
+  ]) {
+    let februarId;
+    const { a, b, basis, eintrag } = zweiGeraete((d) => {
+      const januar = monatliche(d);
+      februarId = bezahleRechnung(d, januar.id, HEUTE, werk).folgeId;
+      return januar;
+    });
+    nimmZahlungZurueck(a, eintrag.id, um(zeitA));
+    bezahleRechnung(b, februarId, HEUTE, um(zeitB));
+    const { daten, konflikte } = vereine(punkt, a, b, basis);
+    gleich(`${punkt}: die Reihe gilt vom Gerät mit der neusten Änderung`,
+      [aktive(daten.buchungen).length, offeneDaten(daten)], soll);
+    gleich(`${punkt}: wird gemeldet`, konflikte.some((text) => text.includes('Muster AG')), true);
+  }
+
+  {
+    // Beide erzeugen dieselbe Kennung für den 28.02., aber mit verschiedenem Ausgangstag.
+    const punkt = 'A bezahlt Januar und Februar, B verschiebt den Januar auf den 30.';
+    const { a, b, basis, eintrag } = zweiGeraete(monatliche);
+    const februarId = bezahleRechnung(a, eintrag.id, HEUTE, um('10:00')).folgeId;
+    bezahleRechnung(a, februarId, HEUTE, um('10:01'));
+    speichereRechnung(b, { ...eintrag, betrag: '100', faellig: '2027-01-30' }, eintrag.id, um('10:05'));
+    bezahleRechnung(b, eintrag.id, HEUTE, um('10:06'));
+    const { daten, konflikte } = vereine(punkt, a, b, basis);
+    gleich(`${punkt}: die ganze Reihe gilt von B`,
+      [aktive(daten.buchungen).length, offeneDaten(daten)], [1, ['2027-02-28']]);
+    gleich(`${punkt}: wird gemeldet`, konflikte.some((text) => text.includes('ganze Reihe')), true);
+    bezahleRechnung(daten, februarId, HEUTE, um('11:00'));
+    gleich(`${punkt}: danach folgt der 30.03.`, offeneDaten(daten), ['2027-03-30']);
+  }
+
+  {
+    // Eine verschobene Folgerechnung hat zu Recht einen anderen Ausgangstag.
+    const punkt = 'A ändert den Betrag im Januar, B verschiebt den Februar';
+    let februarId;
+    const { a, b, basis, eintrag } = zweiGeraete((d) => {
+      const januar = monatliche(d);
+      februarId = bezahleRechnung(d, januar.id, HEUTE, werk).folgeId;
+      return januar;
+    });
+    speichereRechnung(a, { ...eintrag, betrag: '110' }, eintrag.id, um('10:00'));
+    speichereRechnung(b, {
+      ...b.rechnungen.find((r) => r.id === februarId), betrag: '100', faellig: '2027-02-15',
+    }, februarId, um('10:05'));
+    const { daten, konflikte } = vereine(punkt, a, b, basis);
+    gleich(`${punkt}: beides bleibt, kein Widerspruch`,
+      [ausgaben(daten), offeneDaten(daten), konflikte], ['CHF 110.00', ['2027-02-15'], []]);
+  }
+
+  {
+    // Online gilt seit 11:00 eine Sicherung für alle, dieses Gerät erfasste um 10:00 etwas.
+    const online = { ...leereDaten(ZEIT), ersetztAm: um('11:00').zeit };
+    buchung(online, 'ausgabe', 'Freizeit', '50');
+    const lokal = leereDaten(ZEIT);
+    speichereBuchung(lokal, {
+      art: 'ausgabe', haendler: 'Test', betrag: '80', datum: HEUTE, kategorie: 'Freizeit', notiz: '',
+    }, null, um('10:00'));
+    const verbinde = (basis) => waehleStand(lokal, online, basis, 'erstmals', um('12:00').zeit).daten;
+    const erstmals = verbinde(null);
+    gleich('Unabhängiges Gerät verbinden: Auch ältere eigene Einträge bleiben', ausgaben(erstmals), 'CHF 130.00');
+    gleich('Unabhängiges Gerät verbinden: Sie bleiben auch beim nächsten Abgleich',
+      ausgaben(fuehreZusammen(erstmals, online).daten), 'CHF 130.00');
+    gleich('Früher verbundenes Gerät: Ersetzte gemeinsame Einträge kommen nicht zurück',
+      ausgaben(verbinde(structuredClone(lokal))), 'CHF 50.00');
+    gleich('Früher verbundenes Gerät: Nie gemeinsame Einträge bleiben',
+      ausgaben(verbinde(leereDaten(ZEIT))), 'CHF 130.00');
+  }
+
+  {
+    // Die Uhr von B geht nach. Die Änderung folgt trotzdem auf jene, die B schon kennt.
+    const { basis, eintrag, b } = zweiGeraete((d) => speichereBuchung(d, {
+      art: 'ausgabe', haendler: 'Test', betrag: '50', datum: HEUTE, kategorie: 'Freizeit', notiz: '',
+    }, null, um('12:00')));
+    speichereBuchung(b, { ...eintrag, betrag: '60' }, eintrag.id, um('09:00'));
+    gleich('Änderung mit nachgehender Uhr gilt', ausgaben(fuehreZusammen(basis, b).daten), 'CHF 60.00');
+  }
+}
+
+// ---------- Abgleich ----------
+
+// Verhält sich wie GitHub: Ein veralteter «sha» wird abgelehnt, der Inhalt kommt nur mit «raw».
+function neuesTestGithub() {
+  const github = {
+    datei: null, privat: true, offline: false, schluessel: SCHLUESSEL, anfragen: 0, gesendet: [],
+    adressen: new Set(), vorDerAntwort: null, vorDemSchreiben: null,
+  };
+  const antworte = (status, inhalt = '') => new Response(inhalt, { status });
+  github.netz = async (adresse, { method, headers, body }) => {
+    if (github.offline) throw new TypeError('Kein Netz');
+    github.anfragen += 1;
+    github.adressen.add(adresse);
+    await github.vorDerAntwort?.();
+    if (headers.Authorization !== `Bearer ${github.schluessel}`) return antworte(401);
+    if (!adresse.endsWith('/contents/zahlzeit.json')) {
+      return github.privat === null ? antworte(500) : antworte(200, JSON.stringify({ private: github.privat }));
+    }
+    if (method === 'GET') {
+      if (github.datei === null) return antworte(404);
+      return antworte(200, headers.Accept.includes('raw') ? github.datei : '{"content":""}');
+    }
+    github.gesendet.push(body);
+    await github.vorDemSchreiben?.();
+    const { content, sha } = JSON.parse(body);
+    const jetziger = github.datei === null
+      ? undefined : await gitSha(new TextEncoder().encode(github.datei));
+    if (sha !== jetziger) return antworte(409);
+    github.datei = atob(content);
+    return antworte(200, '{}');
+  };
+  return github;
+}
+
+function neuesGeraet(github, tresor, daten = leereDaten(ZEIT)) {
+  const geraet = { daten: structuredClone(daten), basis: null, konflikte: [], schluessel: SCHLUESSEL };
+  geraet.gleicheAb = async (weitere = {}) => {
+    const ergebnis = await gleicheAb({
+      github: neuesGithub({ konto: 'test', bereich: 'daten', schluessel: geraet.schluessel }, github.netz),
+      tresor, basis: geraet.basis, zeit: ZEIT,
+      uebernimm: async (arbeit) => {
+        const neu = arbeit(geraet.daten);
+        geraet.daten = structuredClone(neu.daten);
+        return neu;
+      },
+      ...weitere,
+    });
+    geraet.basis = structuredClone(ergebnis.daten);
+    geraet.konflikte = ergebnis.konflikte;
+  };
+  return geraet;
+}
+
+const fehlerart = (arbeit) => arbeit().then(() => 'kein Fehler', (fehler) => fehler.art ?? String(fehler));
+
+async function pruefeAbgleich() {
+  const tresor = await neuerTresor(PASSWORT);
+  const github = neuesTestGithub();
+  const [a, b] = [neuesGeraet(github, tresor), neuesGeraet(github, tresor)];
+  await a.gleicheAb({ neuAnlegen: true });
+  await b.gleicheAb();
+  buchung(a.daten, 'ausgabe', 'Lebensmittel', '50');
+  buchung(b.daten, 'ausgabe', 'Lebensmittel', '80');
+  await a.gleicheAb();
+  await b.gleicheAb();
+  await a.gleicheAb();
+  gleich('A erfasst 50, B erfasst 80: Ausgaben auf beiden Geräten',
+    [a, b].map((g) => ausgaben(g.daten)), ['CHF 130.00', 'CHF 130.00']);
+  gleich('Verschiedene Einträge sind kein Konflikt', [...a.konflikte, ...b.konflikte], []);
+  const bisher = github.gesendet.length;
+  await a.gleicheAb();
+  gleich('Ist nichts neu, wird nichts hochgeladen', github.gesendet.length, bisher);
+
+  // B schreibt genau zwischen dem Lesen und dem Hochladen von A.
+  buchung(a.daten, 'ausgabe', 'Freizeit', '1');
+  buchung(b.daten, 'ausgabe', 'Freizeit', '2');
+  github.vorDemSchreiben = async () => {
+    github.vorDemSchreiben = null;
+    await b.gleicheAb();
+  };
+  await a.gleicheAb();
+  await b.gleicheAb();
+  gleich('Schreibt B zwischen Lesen und Hochladen von A, bleiben beide Änderungen',
+    [a, b].map((g) => ausgaben(g.daten)), ['CHF 133.00', 'CHF 133.00']);
+
+  rechnung(a.daten, '10', '2027-01-31');
+  Object.assign(a.daten.einstellungen, { farbe: 'dunkel', letzteSicherung: HEUTE });
+  await a.gleicheAb();
+  gleich('Hochgeladen ist nichts lesbar', ['Muster AG', SCHLUESSEL, PASSWORT]
+    .filter((text) => github.gesendet.some((g) => g.includes(text) || atob(JSON.parse(g).content).includes(text))), []);
+  gleich('Änderungsnachricht ist ein fester Text',
+    [...new Set(github.gesendet.map((g) => JSON.parse(g).message))], ['Zahlzeit']);
+  gleich('Der Zugangsschlüssel steht nie in der Adresse',
+    [...github.adressen].some((adresse) => adresse.includes(SCHLUESSEL)), false);
+  const online = await leseSicherung(github.datei, PASSWORT);
+  gleich('Farbwahl und Sicherungsdatum werden nicht hochgeladen',
+    [online.einstellungen.farbe, online.einstellungen.letzteSicherung], ['auto', null]);
+
+  github.datei = await schreibeSicherung(tresor, leereDaten(ZEIT));
+  github.gesendet = [];
+  github.vorDemSchreiben = async () => { github.datei = await schreibeSicherung(tresor, leereDaten(ZEIT)); };
+  gleich('Schreiben immer andere: Abbruch nach fünf Versuchen',
+    [await fehlerart(() => a.gleicheAb()), github.gesendet.length], ['versuche', 5]);
+  github.vorDemSchreiben = null;
+
+  const gross = leereDaten(ZEIT);
+  for (let i = 0; i < 5; i += 1) buchung(gross, 'ausgabe', 'Sonstiges', '1').notiz = 'x'.repeat(200000);
+  github.datei = await schreibeSicherung(tresor, gross);
+  const leeres = neuesGeraet(github, tresor);
+  await leeres.gleicheAb();
+  gleich('Datei über 1 MB ist lesbar',
+    [github.datei.length > 1024 * 1024, ausgaben(leeres.daten)], [true, 'CHF 5.00']);
+
+  gleich('Kennung von GitHub an einem bekannten Beispiel',
+    await gitSha(new TextEncoder().encode('hello world\n')), '3b18e512dba79e4c8300dd08aeb37f8e728b8dad');
+  await abgelehnt('Adresse statt Name des Bereichs',
+    () => leseZugang({ konto: 'test', bereich: 'test/daten', schluessel: SCHLUESSEL }), EingabeFehler);
+  const pat = 'github_pat_erfunden123';
+  for (const [punkt, angaben] of [
+    ['Zugangsschlüssel in beiden Feldern', { konto: 'test', bereich: pat, schluessel: pat }],
+    ['Zugangsschlüssel nur beim Bereich', { konto: 'test', bereich: 'ghp_erfunden123', schluessel: SCHLUESSEL }],
+    ['Zugangsschlüssel ohne üblichen Anfang beim Bereich', { konto: 'test', bereich: SCHLUESSEL, schluessel: SCHLUESSEL }],
+    ['Zugangsschlüssel beim Konto', { konto: SCHLUESSEL, bereich: 'daten', schluessel: SCHLUESSEL }],
+  ]) await abgelehnt(punkt, () => leseZugang(angaben), EingabeFehler);
+  gleich('Richtige Angaben werden angenommen',
+    leseZugang({ konto: 'test', bereich: 'daten', schluessel: pat }),
+    { konto: 'test', bereich: 'daten', schluessel: pat });
+}
+
+async function pruefeAbgleichFehler() {
+  const tresor = await neuerTresor(PASSWORT);
+  const lokal = leereDaten(ZEIT);
+  buchung(lokal, 'ausgabe', 'Freizeit', '50');
+  const fremde = await schreibeSicherung(await neuerTresor('zweites Passwort 1'), leereDaten(ZEIT));
+  const meldungen = new Set();
+  for (const [punkt, stoere, soll] of [
+    ['Öffentlicher Bereich', (github) => { github.privat = false; }, 'oeffentlich'],
+    ['Bereich nicht prüfbar', (github) => { github.privat = null; }, 'ungeprueft'],
+    ['Falscher oder abgelaufener Schlüssel', (_, geraet) => { geraet.schluessel = 'falscherZugang1'; }, 'schluessel'],
+    ['Fehlende Datei', (github) => { github.datei = null; }, 'fehlt'],
+    ['Online mit anderem Passwort', (github) => { github.datei = fremde; }, 'passwort'],
+    ['Kein Internet', (github) => { github.offline = true; }, 'offline'],
+  ]) {
+    const github = neuesTestGithub();
+    github.datei = await schreibeSicherung(tresor, leereDaten(ZEIT));
+    const geraet = neuesGeraet(github, tresor, lokal);
+    stoere(github, geraet);
+    const { datei } = github;
+    let fehler = null;
+    try {
+      await geraet.gleicheAb();
+    } catch (f) {
+      fehler = f;
+    }
+    zeile(punkt, fehler?.art === soll, soll, `${fehler?.art}: ${fehler?.message}`);
+    meldungen.add(fehler?.message);
+    gleich(`${punkt}: lokal und online unverändert, nichts hochgeladen`,
+      [JSON.stringify(geraet.daten) === JSON.stringify(lokal), github.datei === datei, github.gesendet.length],
+      [true, true, 0]);
+  }
+  gleich('Jeder Fehler hat eine eigene Meldung', meldungen.size, 6);
+  await abgelehnt('Verbinden mit falschem Passwort',
+    () => oeffneOnline(fremde, 'falsches Passwort 1'), TresorFehler);
+
+  // Auch vor dem allerersten Hochladen.
+  const github = neuesTestGithub();
+  github.privat = false;
+  await fehlerart(() => neuesGeraet(github, tresor, lokal).gleicheAb({ neuAnlegen: true }));
+  gleich('Erstes Hochladen in einen öffentlichen Bereich: nichts gesendet',
+    [github.datei, github.gesendet.length], [null, 0]);
+}
+
+async function pruefeSicherungUndAbgleich() {
+  const tresor = await neuerTresor(PASSWORT);
+  const github = neuesTestGithub();
+  const [a, b] = [neuesGeraet(github, tresor), neuesGeraet(github, tresor)];
+  buchung(a.daten, 'ausgabe', 'Freizeit', '50');
+  const sicherung = await schreibeSicherung(tresor, a.daten);
+  const erfasse = (geraet, betrag, uhrzeit) => speichereBuchung(geraet.daten, {
+    art: 'ausgabe', haendler: 'Test', betrag, datum: HEUTE, kategorie: 'Freizeit', notiz: '',
+  }, null, um(uhrzeit));
+  erfasse(a, '80', '09:00');
+  await a.gleicheAb({ neuAnlegen: true });
+  await b.gleicheAb();
+  // B ändert noch etwas, bevor A die Sicherung für alle gelten lässt.
+  erfasse(b, '5', '10:00');
+  a.daten = pruefeDaten(await leseSicherung(sicherung, PASSWORT));
+  await a.gleicheAb({ art: 'lokal', zeit: um('11:00').zeit });
+  await b.gleicheAb();
+  gleich('Sicherung gilt für alle: B bringt nichts zurück',
+    [a, b].map((g) => ausgaben(g.daten)), ['CHF 50.00', 'CHF 50.00']);
+  erfasse(b, '20', '12:00');
+  await b.gleicheAb();
+  await a.gleicheAb();
+  gleich('Sicherung gilt für alle: Spätere Änderungen bleiben',
+    [a, b].map((g) => ausgaben(g.daten)), ['CHF 70.00', 'CHF 70.00']);
+  a.daten = pruefeDaten(await leseSicherung(sicherung, PASSWORT));
+  await a.gleicheAb({ art: 'online' });
+  gleich('Online-Stand holen ersetzt die Sicherung', ausgaben(a.daten), 'CHF 70.00');
+
+  const speicher = neuerSpeicher('zahlzeit-pruefung');
+  await speicher.loesche();
+  try {
+    const paket = await verschluessle(tresor, a.daten);
+    await speicher.schreibe(paket, null);
+    gleich('Ohne eingerichteten Abgleich ist nichts anzuhalten',
+      await haltAbgleichAn(speicher, tresor), [{}, null]);
+    const zugang = { konto: 'test', bereich: 'daten', schluessel: SCHLUESSEL, pause: false };
+    await speicher.schreibe(null, paket.iv, { zugang: await verschluessle(tresor, zugang) });
+    gleich('Der Zugangsschlüssel ist im Speicher nicht lesbar',
+      new TextDecoder().decode((await speicher.lies('zugang')).inhalt).includes(SCHLUESSEL), false);
+    const angehalten = await haltAbgleichAn(speicher, tresor);
+    await speicher.schreibe(null, paket.iv, ...angehalten);
+    gleich('Das Anhalten wird gespeichert',
+      await entschluessle(tresor, await speicher.lies('zugang')), { ...zugang, pause: true });
+    await speicher.schreibe(null, paket.iv, { zugang: null });
+    await abgelehnt('Anhalten bringt einen unterdessen entfernten Zugangsschlüssel nicht zurück',
+      () => speicher.schreibe(null, paket.iv, ...angehalten), ZugangFehler);
+    gleich('Der Zugangsschlüssel bleibt entfernt', await speicher.lies('zugang'), null);
+  } finally {
+    await speicher.loesche();
+  }
+}
+
+// ---------- Bedienung der App ----------
+
+const warte = (ms) => new Promise((erfuellt) => { setTimeout(erfuellt, ms); });
+
+async function warteBis(was, bedingung) {
+  for (let i = 0; i < 1000; i += 1) {
+    if (await bedingung()) return;
+    await warte(20);
+  }
+  throw new Error(`Vergeblich gewartet: ${was}`);
+}
+
+// Bedient die echte App wie ein Benutzer, mit Testdatenbank und nachgestelltem GitHub.
+async function mitApp(github, { daten, zugang, basis }, arbeit) {
+  const speicher = neuerSpeicher('zahlzeit-pruefung');
+  await speicher.loesche();
+  const tresor = await neuerTresor(PASSWORT);
+  await speicher.schreibe(await verschluessle(tresor, daten), null, {
+    zugang: await verschluessle(tresor, zugang), basis: await verschluessle(tresor, basis),
+  });
+  const rahmen = document.createElement('div');
+  rahmen.hidden = true;
+  for (const id of ['sperre', 'app', 'monat-text', 'inhalt', 'navigation', 'meldung']) {
+    const teil = document.createElement('div');
+    teil.id = id;
+    rahmen.append(teil);
+  }
+  document.body.append(rahmen);
+  const dialog = document.getElementById('dialog');
+  const teil = (id) => rahmen.querySelector(`#${id}`);
+  const finde = (text) => [...rahmen.querySelectorAll('button'), ...dialog.querySelectorAll('button')]
+    .find((k) => k.textContent === text);
+  const app = {
+    speicher, tresor, dialog, finde,
+    text: () => teil('inhalt').textContent,
+    absaetze: () => [...teil('inhalt').querySelectorAll('p')].map((p) => p.textContent),
+    klicke: (text) => {
+      if (!finde(text)) throw new Error(`Schaltfläche fehlt: ${text}`);
+      finde(text).click();
+    },
+    // Füllt die Felder des Dialogs der Reihe nach aus und bestätigt.
+    bestaetige: (...werte) => {
+      const felder = dialog.querySelectorAll('input');
+      werte.forEach((wert, i) => { felder[i].value = wert; });
+      dialog.querySelector('form').requestSubmit();
+    },
+    dialogZu: () => warteBis('Dialog schliesst sich', () => !dialog.open),
+    zugang: async () => {
+      const paket = await speicher.lies('zugang');
+      return paket && entschluessle(tresor, paket);
+    },
+  };
+  const sperrformular = () => teil('sperre').querySelector('form');
+  // Entsperrt und öffnet «Mehr».
+  app.entsperre = async () => {
+    await warteBis('Sperrbildschirm', sperrformular);
+    sperrformular().querySelector('input').value = PASSWORT;
+    sperrformular().requestSubmit();
+    await warteBis('Entsperren', app.text);
+    app.klicke('Mehr');
+  };
+  app.sperre = richtePruefungEin(speicher, github.netz);
+  try {
+    await app.entsperre();
+    await arbeit(app);
+  } finally {
+    app.sperre();
+    await warteBis('Sperrbildschirm am Schluss', sperrformular);
+    rahmen.remove();
+    await speicher.loesche();
+  }
+}
+
+// Fängt die Datei ab, die beim Herunterladen entstünde.
+async function fangeDownload(arbeit) {
+  const { createObjectURL } = URL;
+  const { click } = HTMLAnchorElement.prototype;
+  let datei = null;
+  URL.createObjectURL = (inhalt) => { datei = inhalt; return createObjectURL.call(URL, inhalt); };
+  HTMLAnchorElement.prototype.click = () => {};
+  try {
+    arbeit();
+    await warteBis('Datei der Sicherung', () => datei);
+    return await datei.text();
+  } finally {
+    URL.createObjectURL = createObjectURL;
+    HTMLAnchorElement.prototype.click = click;
+  }
+}
+
+const testZugang = (pause) => ({ konto: 'test', bereich: 'daten', schluessel: SCHLUESSEL, pause });
+
+async function pruefeAppMitPause() {
+  const github = neuesTestGithub();
+  github.datei = await schreibeSicherung(await neuerTresor(PASSWORT), leereDaten(ZEIT));
+  const daten = leereDaten(ZEIT);
+  buchung(daten, 'ausgabe', 'Freizeit', '50');
+  await mitApp(github, { daten, zugang: testZugang(true), basis: leereDaten(ZEIT) }, async (app) => {
+    await warteBis('Lage des Abgleichs', () => app.text().includes('Angehalten'));
+    await warte(500);
+    gleich('App: Nach dem Entsperren bleibt der Abgleich angehalten, keine Anfrage', github.anfragen, 0);
+    gleich('App: Hinweis zum Passwort unter «Mehr»', app.absaetze().filter((p) => p.includes('Passwort')),
+      ['Eine neue Sicherung wird mit deinem jetzigen Passwort verschlüsselt. '
+        + 'Ältere öffnen sich mit dem Passwort, das beim Herunterladen galt.']);
+
+    const text = await fangeDownload(() => app.klicke('Sicherung herunterladen'));
+    const sicherung = await leseSicherung(text, PASSWORT);
+    gleich('App: Die heruntergeladene Sicherung enthält die Daten', ausgaben(pruefeDaten(sicherung)), 'CHF 50.00');
+    gleich('App: Sie enthält den Zugangsschlüssel auch entschlüsselt nicht',
+      [JSON.stringify(sicherung).includes(SCHLUESSEL), Object.keys(sicherung).sort()],
+      [false, Object.keys(leereDaten(ZEIT)).sort()]);
+    await warteBis('Datum der Sicherung', () => app.text().includes('Letzte Sicherung heruntergeladen'));
+
+    // Der alte Zugangsschlüssel ist abgelaufen.
+    github.schluessel = 'neuerZugang123';
+    app.klicke('Neuen Zugangsschlüssel eingeben');
+    app.bestaetige(github.schluessel);
+    await app.dialogZu();
+    gleich('App: Neuer Zugangsschlüssel während der Pause, sie bleibt bestehen',
+      [await app.zugang(), github.gesendet.length], [{ ...testZugang(true), schluessel: github.schluessel }, 0]);
+
+    github.datei = null;
+    app.klicke('Sicherung gilt für alle Geräte');
+    app.bestaetige();
+    await warteBis('Fehler im Dialog', () => app.dialog.querySelector('.fehler')?.textContent);
+    await warteBis('Abbrechen', () => !app.finde('Abbrechen').disabled);
+    app.klicke('Abbrechen');
+    app.klicke('Daten neu hochladen');
+    app.bestaetige();
+    await app.dialogZu();
+    const online = github.datei && await leseSicherung(github.datei, PASSWORT);
+    gleich('App: Verschwundene Datei entsteht auch während der Pause neu und gilt für alle',
+      [online && ausgaben(online), Boolean(online?.ersetztAm), (await app.zugang()).pause],
+      ['CHF 50.00', true, false]);
+
+    app.klicke('Abgleich beenden');
+    app.bestaetige();
+    await app.dialogZu();
+    gleich('App: Abgleich beenden entfernt den Zugangsschlüssel', await app.zugang(), null);
+    gleich('App: Danach steht unter «Mehr», dass bei GitHub noch ein Stand liegt',
+      [app.text().includes('bleibt bei GitHub, bis du ihn dort löschst'), app.text().includes('Daten liegen nur in diesem Browser')],
+      [true, false]);
+  });
+}
+
+async function pruefeAppMitKonflikt() {
+  const { a, b, basis, eintrag } = zweiGeraete((d) => buchung(d, 'ausgabe', 'Freizeit', '50'));
+  speichereBuchung(a, { ...eintrag, betrag: '60' }, eintrag.id, um('10:00'));
+  buchung(a, 'ausgabe', 'Lebensmittel', '1');
+  speichereBuchung(b, { ...eintrag, betrag: '70' }, eintrag.id, um('10:05'));
+  const github = neuesTestGithub();
+  await mitApp(github, { daten: a, zugang: testZugang(true), basis }, async (app) => {
+    await warteBis('Lage des Abgleichs', () => app.text().includes('Angehalten'));
+    // Die Online-Datei braucht den Tresor dieses Geräts, darum beginnt der Abgleich erst jetzt.
+    github.datei = await schreibeSicherung(app.tresor, b);
+    const iv = async () => (await app.speicher.lies()).iv;
+    await app.speicher.schreibe(null, await iv(), { zugang: await verschluessle(app.tresor, testZugang(false)) });
+    github.vorDemSchreiben = () => { throw new TypeError('Kein Netz'); };
+    app.sperre();
+    await app.entsperre();
+    await warteBis('Abbruch beim Hochladen', () => app.text().includes('Offline.'));
+    gleich('App: Konflikt wird auch gemeldet, wenn das Hochladen scheitert',
+      app.absaetze().some((p) => p.startsWith('Auf zwei Geräten verschieden geändert: Buchung Test Freizeit')), true);
+
+    // Ein anderes Fenster beendet den Abgleich, während hier hochgeladen wird.
+    github.vorDemSchreiben = async () => app.speicher.schreibe(null, await iv(), { zugang: null });
+    app.klicke('Jetzt abgleichen');
+    await warteBis('Ende des Abgleichs', () => app.finde('Abgleich einrichten'));
+    gleich('App: Im anderen Fenster beendet, der Zugangsschlüssel kommt nicht zurück',
+      [github.gesendet.length, await app.zugang()], [2, null]);
+
+    github.anfragen = 0;
+    app.klicke('Abgleich einrichten');
+    app.bestaetige('test', 'github_pat_erfunden123', 'github_pat_erfunden123');
+    await warteBis('Ablehnung im Dialog', () => app.dialog.querySelector('.fehler').textContent);
+    await warteBis('Abbrechen', () => !app.finde('Abbrechen').disabled);
+    gleich('App: Mit einem Zugangsschlüssel als Bereichsname wird nichts gesendet', github.anfragen, 0);
+
+    // Gesperrt, während die Einrichtung auf die erste Antwort wartet.
+    let antworte;
+    github.vorDerAntwort = () => new Promise((erfuellt) => { antworte = erfuellt; });
+    app.bestaetige('test', 'daten', SCHLUESSEL);
+    await warteBis('Anfrage der Einrichtung', () => antworte);
+    app.sperre();
+    antworte();
+    await warte(300);
+    gleich('App: Nach dem Sperren fragt die Einrichtung nicht weiter', github.anfragen, 1);
+  });
+}
+
+async function pruefeAlles() {
+  const gesamt = document.getElementById('gesamt');
+  gesamt.textContent = 'Prüfung läuft …';
+  for (const pruefung of [
+    pruefeUeberschuss, pruefeBudget, pruefeAuswertung, pruefeFaelligkeit, pruefeBetraege,
+    pruefeWiederholung, pruefeLoeschenInReihe, pruefeBeendeteReihe, pruefeKalenderende,
+    pruefeVorschau, pruefeDatenbestand, pruefeSicherungsablauf, pruefeWarteschlange, pruefeTresor,
+    pruefeWiederherstellung, pruefeMaengel, pruefeZusammenfuehren, pruefeAbgleich,
+    pruefeAbgleichFehler, pruefeSicherungUndAbgleich, pruefeDialog, pruefeAnzeige,
+    pruefeAppMitPause, pruefeAppMitKonflikt,
+  ]) {
+    try {
+      await pruefung();
+    } catch (fehler) {
+      zeile(`Abbruch in ${pruefung.name}`, false, 'läuft durch', String(fehler));
+    }
+  }
+  const alle = anzahlOk === anzahl;
+  gesamt.className = alle ? 'ok' : 'fehler';
+  gesamt.textContent = alle
+    ? `Alles ok: ${anzahlOk} von ${anzahl} Punkten`
+    : `${anzahl - anzahlOk} Fehler, ${anzahlOk} von ${anzahl} Punkten ok`;
+}
+
+pruefeAlles();

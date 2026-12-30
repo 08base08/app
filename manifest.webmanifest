@@ -1,0 +1,14 @@
+{
+  "name": "Zahlzeit",
+  "short_name": "Zahlzeit",
+  "description": "Zahlzeit-Fassung 2",
+  "lang": "de-CH",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "background_color": "#f3f6f2",
+  "theme_color": "#1f6b45",
+  "icons": [
+    { "src": "symbol.png", "sizes": "512x512", "type": "image/png" }
+  ]
+}
