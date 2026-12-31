@@ -1,4 +1,4 @@
-/* Zahlzeit-Fassung 2 */
+/* Zahlzeit-Fassung 4 */
 /* Gestaltung von Zahlzeit: zuerst für 375 Pixel Breite, ab 800 Pixel mehrspaltig. */
 
 :root {
@@ -167,6 +167,14 @@ dialog {
   background: var(--flaeche); color: var(--text);
 }
 dialog::backdrop { background: rgb(0 0 0 / 45%); }
+/* Schaltflächen der Vorschau: beim Scrollen immer sichtbar, am Schluss unter dem letzten Eintrag.
+   Über dem unteren Rand des iPhones liegt der ganze Dialog, siehe «max-height» weiter unten. */
+dialog.mit-fuss { padding-bottom: 0; scroll-padding-bottom: 6rem; }
+.fuss {
+  position: sticky; bottom: 0;
+  margin: 0 -1.1rem; padding: 0.75rem 1.1rem;
+  background: var(--flaeche); border-top: 1px solid var(--linie);
+}
 .fehler { color: var(--warnung); font-weight: 600; }
 .fehler:empty { display: none; }
 

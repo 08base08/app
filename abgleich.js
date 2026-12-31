@@ -1,13 +1,13 @@
-// Zahlzeit-Fassung 2
+// Zahlzeit-Fassung 4
 // Abgleich mit einer verschlüsselten Datei in einem privaten Bereich bei GitHub.
 // Der Netzzugriff «netz» wird übergeben, die Prüfseite stellt GitHub damit nach.
 // Fehlermeldungen enthalten nie den Zugangsschlüssel oder den Text eines fremden Fehlers.
 
 import {
-  ANFANG, DATENVERSION, EingabeFehler, leereDaten, pruefeDaten, zeitNach,
+  ANFANG, DATENVERSION, EingabeFehler, LISTEN, leereDaten, neusterZeitpunkt, pruefeDaten, zeitNach,
 } from './rechnen.js';
 import { entschluessle, lesePaket, oeffne, schreibeSicherung } from './tresor.js';
-import { fuehreZusammen, gemeinsam, gleicherBestand, neusterZeitpunkt } from './zusammenfuehren.js';
+import { fuehreZusammen, gemeinsam, gleicherBestand } from './zusammenfuehren.js';
 
 const GITHUB = 'https://api.github.com';
 const DATEI = 'zahlzeit.json';
@@ -168,7 +168,7 @@ async function oeffneMitTresor(tresor, text) {
 // Gerät früher schon gemeinsam gespeichert hatte. Ohne «basis» ist sein Bestand unabhängig.
 function verbindeErstmals(lokal, online, basis) {
   if (!basis) return fuehreZusammen({ ...lokal, ersetztAm: online.ersetztAm }, online);
-  const bekannte = new Set([...basis.rechnungen, ...basis.buchungen, ...basis.budgets].map((s) => s.id));
+  const bekannte = new Set(LISTEN.flatMap((liste) => basis[liste].map((s) => s.id)));
   return fuehreZusammen(lokal, online, basis, bekannte);
 }
 

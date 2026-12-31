@@ -1,11 +1,11 @@
-// Zahlzeit-Fassung 2
+// Zahlzeit-Fassung 4
 // Anzeige, Eingaben und Sperren von Zahlzeit.
 // Eingaben des Benutzers gelangen nur als Text auf die Seite, siehe «el».
 
 import {
   ANFANG, AUSGABEKATEGORIEN, EingabeFehler, KATEGORIEN, UMBUCHUNG, WIEDERHOLUNGEN,
   aktive, auswertung, betragFuerEingabe, bezahleRechnung, bezahlteRechnungen, budgetStand,
-  buchungenImMonat, finde, folgeZustand, formatBetrag, formatDatum, formatMonat,
+  buchungenImMonat, finde, folgeZustand, formatBetrag, formatDatum, formatMonat, hebeAn,
   istUeberfaellig, leereDaten, loescheBuchung, loescheBudget, loescheRechnung, monatVon,
   monatsStand, nimmZahlungZurueck, plusMonate, pruefeDaten, speichereBuchung, speichereBudget,
   speichereRechnung, sucheBuchungen, uebernehmeVormonat, ueberfaellige, verpflichtungen,
@@ -17,6 +17,10 @@ import {
 } from './tresor.js';
 import { KonfliktFehler, ZugangFehler, neueWarteschlange, neuerSpeicher } from './speicher.js';
 import { gemeinsam, gleicherBestand } from './zusammenfuehren.js';
+import {
+  NEU, WEGLASSEN, findeWiederkehrende, leseAuszug, letzterAuszug, loescheZuordnung, neueWahl,
+  nimmAuszugZurueck, uebernehmeAuszug,
+} from './auszug.js';
 import {
   AbgleichFehler, gleicheAb, leseZugang, neuesGithub, oeffneOnline, waehleStand,
 } from './abgleich.js';
@@ -51,6 +55,8 @@ function leereZustand() {
     abbruch: null, seit: 0, um: null, abgleichFehler: null, hinweise: [],
     bereich: 'uebersicht', monat: monatVon(heute()), tag: null,
     filter: 'offen', ansicht: 'liste', gruppe: 'kategorie', suche: '',
+    // Kontoauszug in der Vorschau und was beim letzten Übernehmen herauskam.
+    einlesen: null, ergebnis: null,
   });
 }
 
@@ -171,35 +177,44 @@ function schliesseDialog() {
   const dialog = hole('dialog');
   if (dialog.open) dialog.close();
   dialog.replaceChildren();
+  zustand.einlesen = null;
 }
 
 // «beiOk» speichert und wirft bei einem Problem einen Fehler, der im Dialog erscheint.
 // «neu»: Bei einem Konflikt mit einem anderen Fenster bleiben die Eingaben stehen.
+// «beiKonflikt» passt sie an den neuen Stand an. «fest»: Esc schliesst den Dialog nicht,
+// und die Schaltflächen bleiben beim Scrollen sichtbar.
 // Solange «beiOk» läuft, lässt sich der Dialog nicht schliessen: Ein Abbrechen käme zu spät.
 // Auch von der Prüfseite benutzt.
-export function zeigeDialog({ titel, inhalt, ok = 'Speichern', gefahr = false, loeschen = null, neu = false, beiOk }) {
+export function zeigeDialog({
+  titel, inhalt, ok = 'Speichern', gefahr = false, loeschen = null, neu = false, fest = false,
+  beiKonflikt = () => {}, beiOk,
+}) {
   const dialog = hole('dialog');
   let ladung = warteschlange.ladung();
   const fehlerfeld = el('p', { klasse: 'fehler', role: 'alert' });
   const okKnopf = el('button', { type: 'submit', klasse: gefahr ? 'gefahr' : 'haupt' }, ok);
+  const knoepfe = el('div', { klasse: 'knoepfe' },
+    okKnopf,
+    knopf('Abbrechen', schliesseDialog),
+    loeschen ? knopf('Löschen', () => {
+      if (ladung === warteschlange.ladung()) {
+        loeschen();
+      } else {
+        schliesseDialog();
+        melde(fehlertext(new KonfliktFehler(false)));
+      }
+    }, 'gefahr') : null);
   const formular = el('form', { noValidate: true, autocomplete: 'off' },
     el('h2', { id: 'dialog-titel' }, titel),
     ...inhalt,
-    fehlerfeld,
-    el('div', { klasse: 'knoepfe' },
-      okKnopf,
-      knopf('Abbrechen', schliesseDialog),
-      loeschen ? knopf('Löschen', () => {
-        if (ladung === warteschlange.ladung()) {
-          loeschen();
-        } else {
-          schliesseDialog();
-          melde(fehlertext(new KonfliktFehler(false)));
-        }
-      }, 'gefahr') : null));
+    ...(fest ? [el('div', { klasse: 'stapel fuss' }, fehlerfeld, knoepfe)] : [fehlerfeld, knoepfe]));
+  dialog.classList.toggle('mit-fuss', fest);
   const haltOffen = (ereignis) => {
     if (ereignis.type === 'cancel' || ereignis.key === 'Escape') ereignis.preventDefault();
   };
+  dialog.oncancel = fest ? haltOffen : null;
+  dialog.onkeydown = fest ? haltOffen : null;
   const setzeLaufend = (laeuft) => {
     for (const k of formular.querySelectorAll('button')) k.disabled = laeuft;
     const aendereHorcher = laeuft ? 'addEventListener' : 'removeEventListener';
@@ -225,6 +240,7 @@ export function zeigeDialog({ titel, inhalt, ok = 'Speichern', gefahr = false, l
         if (formular.isConnected) schliesseDialog();
         melde(fehlertext(fehler));
       } else {
+        if (istNeuererStand(fehler)) beiKonflikt();
         fehlerfeld.textContent = fehlertext(fehler);
       }
     } finally {
@@ -295,6 +311,8 @@ function uebernimm(tresor, daten, iv) {
 async function ladeZugang(tresor) {
   const pakete = await Promise.all(['zugang', 'basis'].map((name) => speicher.lies(name)));
   const [zugang, basis] = await Promise.all(pakete.map((p) => (p ? entschluessle(tresor, p) : null)));
+  // Der gemerkte Stand kann noch von einer älteren Fassung der App stammen.
+  hebeAn(basis);
   if (zustand.tresor === tresor) Object.assign(zustand, { zugang, zugangIv: pakete[0]?.iv ?? null, basis });
 }
 
@@ -1179,7 +1197,10 @@ function zeichneBuchungen() {
   return [
     el('div', { klasse: 'zeile' },
       el('h1', {}, 'Buchungen'),
-      knopf('Buchung erfassen', () => bearbeiteBuchung(null), 'haupt')),
+      el('div', { klasse: 'knoepfe' },
+        knopf('Buchung erfassen', () => bearbeiteBuchung(null), 'haupt'),
+        knopf('Kontoauszug einlesen', waehleAuszug))),
+    ...(zustand.ergebnis ? [zeichneErgebnisDesAuszugs(zustand.ergebnis)] : []),
     umschalter('Ansicht', [['liste', 'Liste'], ['auswertung', 'Auswertung']],
       ansicht, (wert) => waehle({ ansicht: wert })),
     ...(ansicht === 'liste' ? zeichneBuchungsListe() : zeichneAuswertung()),
@@ -1318,6 +1339,268 @@ function bearbeiteBudget(zeile, kategorien) {
   });
 }
 
+// ---------- Kontoauszug ----------
+
+const zeitraum = ({ von, bis }) => `${formatDatum(von)} bis ${formatDatum(bis)}`;
+const anzahlText = (zahl, eine, mehrere) => `${zahl} ${zahl === 1 ? eine : mehrere}`;
+
+function waehleAuszug() {
+  const datei = el('input', { type: 'file', accept: '.csv,text/csv' });
+  const { tresor } = zustand;
+  zeigeDialog({
+    titel: 'Kontoauszug einlesen',
+    inhalt: [
+      el('p', {}, 'Wähle den Kontoauszug der ZKB als CSV-Datei. Danach siehst du eine Vorschau, '
+        + 'gespeichert wird noch nichts.'),
+      beschriftet('Datei', datei, 'Die Datei wird nur auf diesem Gerät gelesen und nicht aufbewahrt.'),
+    ],
+    ok: 'Vorschau anzeigen',
+    beiOk: async () => {
+      if (!datei.files[0]) throw new EingabeFehler('Bitte eine Datei wählen.');
+      const auszug = leseAuszug(await datei.files[0].text());
+      // Unterdessen gesperrt: nichts mehr in die Seite holen.
+      if (zustand.tresor !== tresor) return;
+      zustand.einlesen = { auszug, wahl: neueWahl(), offene: new Set(), zugestimmt: false };
+      zeigeVorschau();
+    },
+  });
+}
+
+function zeigeVorschau() {
+  const bereich = el('div', { klasse: 'stapel' });
+  const zeichneNeu = () => {
+    if (!zustand.einlesen) return;
+    const dialog = hole('dialog');
+    const { scrollTop } = dialog;
+    const { name } = document.activeElement;
+    bereich.replaceChildren(...zeichneVorschau(zeichneNeu));
+    // Die Auswahl bleibt dort, wo der Benutzer war.
+    if (name) [...bereich.querySelectorAll('select, input')].find((feld) => feld.name === name)?.focus();
+    dialog.scrollTop = scrollTop;
+  };
+  zeichneNeu();
+  zeigeDialog({
+    titel: 'Vorschau des Kontoauszugs',
+    inhalt: [bereich],
+    ok: 'Übernehmen',
+    neu: true,
+    fest: true,
+    beiKonflikt: zeichneNeu,
+    beiOk: uebernimmAuszug,
+  });
+}
+
+async function uebernimmAuszug() {
+  const { tresor, einlesen: { auszug, wahl, zugestimmt } } = zustand;
+  if (auszug.luecken.length && !zugestimmt) {
+    throw new EingabeFehler('Bitte zuerst oben bestätigen, dass du trotz der Warnung weitermachen willst.');
+  }
+  const stand = await aendere((daten, werk) => {
+    const ergebnis = uebernehmeAuszug(daten, auszug, wahl, werk);
+    if (ergebnis.offen) throw new EingabeFehler('Bitte zuerst alle Fragen beantworten.');
+    if (!ergebnis.anzahl) throw new EingabeFehler('In diesem Auszug gibt es nichts Neues zu übernehmen.');
+    return ergebnis;
+  });
+  if (zustand.tresor !== tresor) return;
+  const vorschlaege = findeWiederkehrende(zustand.daten, auszug.bis, heute());
+  waehle({ ergebnis: { stand, vorschlaege }, ansicht: 'liste', suche: '', monat: monatVon(auszug.bis) });
+}
+
+function zahlenText(stand) {
+  return [
+    anzahlText(stand.neue, 'neue Buchung', 'neue Buchungen'),
+    ...(stand.bezahlte ? [anzahlText(stand.bezahlte, 'Rechnung bezahlt', 'Rechnungen bezahlt')] : []),
+    ...(stand.dieselben ? [`${stand.dieselben} schon von Hand erfasst`] : []),
+    ...(stand.weggelassen ? [`${stand.weggelassen} weggelassen`] : []),
+    `${stand.vorhandene} schon vorhanden`,
+    `${stand.vorlaeufige} vorläufige nicht übernommen`,
+  ].join(', ');
+}
+
+function zeichneSummen(stand) {
+  return [
+    el('p', {}, `Zeitraum: ${zeitraum(stand)}`),
+    el('p', {}, zahlenText(stand)),
+    el('p', {}, `Einnahmen ${formatBetrag(stand.einnahmen)}, Ausgaben ${formatBetrag(stand.ausgaben)}`
+      + `${stand.umbuchungen ? `, dazu Umbuchungen ${formatBetrag(stand.umbuchungen)}` : ''}`),
+  ];
+}
+
+// Die Vorschau übernimmt den Auszug in eine Kopie der Daten und zeigt, was dabei herauskommt.
+function zeichneVorschau(zeichneNeu) {
+  const { auszug, wahl } = zustand.einlesen;
+  const stand = uebernehmeAuszug(structuredClone(zustand.daten), auszug, wahl, {
+    zeit: new Date().toISOString(), neueId: () => crypto.randomUUID(),
+  });
+  const abschnitt = (titel, inhalt) => (inhalt.length ? [el('h3', {}, titel), ...inhalt] : []);
+  // Bestätigte bleiben an ihrem Platz, sonst springt die Liste beim Durchsehen.
+  const haendler = (pruefen) => stand.gruppen.filter((g) => g.pruefen === pruefen)
+    .map((g) => zeichneHaendler(g, zeichneNeu));
+  return [
+    ...(auszug.luecken.length ? [zeichneWarnung(auszug.luecken)] : []),
+    ...zeichneSummen(stand),
+    ...abschnitt('Gehört das zusammen?', stand.fragen.map((f) => zeichneFrage(f, zeichneNeu))),
+    ...abschnitt('Händler prüfen', haendler(true)),
+    ...zeichneErkannte(haendler(false)),
+    ...abschnitt('Früher gelöscht oder weggelassen', stand.frueher.map((posten) => (
+      zeichneHaken(`wieder ${posten.id}`, `${postenText(posten)} wieder aufnehmen`,
+        wahl.wieder.has(posten.id), (gewaehlt) => {
+          if (gewaehlt) wahl.wieder.add(posten.id);
+          else wahl.wieder.delete(posten.id);
+          zeichneNeu();
+        })))),
+  ];
+}
+
+function zeichneErkannte(karten) {
+  if (!karten.length) return [];
+  const { offene } = zustand.einlesen;
+  const erkannte = el('details', { open: offene.has('erkannte') },
+    el('summary', {}, `Sicher erkannt: ${karten.length} Händler`),
+    el('div', { klasse: 'stapel' }, ...karten));
+  erkannte.addEventListener('toggle', () => {
+    if (erkannte.open) offene.add('erkannte');
+    else offene.delete('erkannte');
+  });
+  return [erkannte];
+}
+
+const postenText = (p) => `${formatDatum(p.datum)}, ${p.name}, ${formatBetrag(p.betrag)}`;
+
+function zeichneHaken(name, text, gewaehlt, beiWahl) {
+  const haken = el('input', { type: 'checkbox', name, checked: gewaehlt });
+  haken.addEventListener('change', () => beiWahl(haken.checked));
+  return el('label', {}, el('span', {}, haken, ` ${text}`));
+}
+
+function zeichneWarnung(luecken) {
+  const zeilen = luecken.slice(0, 5).join(', ') + (luecken.length > 5 ? ' und weitere' : '');
+  return el('div', { klasse: 'stapel' },
+    el('p', { klasse: 'warnung', role: 'alert' }, 'Achtung: Die Saldi passen nicht zusammen. '
+      + `Wahrscheinlich fehlen Buchungen, siehe nach Zeile ${zeilen}. Lade den Auszug besser nochmals herunter.`),
+    zeichneHaken('trotzdem', 'Trotzdem weitermachen', zustand.einlesen.zugestimmt,
+      (gewaehlt) => { zustand.einlesen.zugestimmt = gewaehlt; }));
+}
+
+function zeichneFrage({ posten, treffer, antwort }, zeichneNeu) {
+  const { antworten } = zustand.einlesen.wahl;
+  const feld = auswahl([
+    ['', 'Bitte wählen'],
+    ...treffer.map(({ wert, rechnung, buchung, aehnlich }) => [wert, `${rechnung
+      ? `Bezahlt Rechnung ${rechnung.empfaenger}, fällig ${formatDatum(rechnung.faellig)}`
+      : `Ist dieselbe wie ${buchung.haendler} vom ${formatDatum(buchung.datum)}`}${
+      aehnlich ? ' (Name passt)' : ''}`]),
+    [NEU, 'Nein, neue Buchung'],
+  ], antwort ?? '');
+  feld.name = `frage ${posten.id}`;
+  feld.addEventListener('change', () => {
+    antworten.set(posten.id, feld.value);
+    zeichneNeu();
+  });
+  return beschriftet(postenText(posten), feld);
+}
+
+function zeichneHaendler(gruppe, zeichneNeu) {
+  const { wahl, offene } = zustand.einlesen;
+  const { schluessel, posten, kategorie, unsicher } = gruppe;
+  const setze = (wert) => {
+    wahl.kategorien.set(schluessel, wert);
+    zeichneNeu();
+  };
+  const feld = auswahl(alsPaare(KATEGORIEN), kategorie);
+  feld.name = `haendler ${schluessel}`;
+  feld.addEventListener('change', () => setze(feld.value));
+  const einzelne = el('details', { open: offene.has(schluessel) },
+    el('summary', {}, `${anzahlText(posten.length, 'Buchung', 'Buchungen')}, `
+      + `${gruppe.art === 'einnahme' ? 'Einnahmen' : 'Ausgaben'} ${formatBetrag(gruppe.betrag)}`));
+  // Die einzelnen Buchungen entstehen erst beim Aufklappen, sonst wird ein Jahr zu träge.
+  const fuelle = () => {
+    if (einzelne.open) offene.add(schluessel);
+    else offene.delete(schluessel);
+    if (einzelne.open && einzelne.children.length === 1) {
+      einzelne.append(...posten.map((p) => zeichnePosten(p, zeichneNeu)));
+    }
+  };
+  fuelle();
+  einzelne.addEventListener('toggle', fuelle);
+  return el('div', { klasse: 'karte stapel' },
+    beschriftet(gruppe.name, feld),
+    unsicher ? el('div', { klasse: 'zeile' },
+      el('span', { klasse: 'warnung' }, 'bitte prüfen'), knopf('Stimmt', () => setze(kategorie))) : null,
+    einzelne);
+}
+
+function zeichnePosten(posten, zeichneNeu) {
+  const { einzeln } = zustand.einlesen.wahl;
+  const feld = auswahl([['', 'Wie der Händler'], ...alsPaare(KATEGORIEN), [WEGLASSEN, 'Weglassen']],
+    einzeln.get(posten.id) ?? '');
+  feld.name = `einzeln ${posten.id}`;
+  feld.addEventListener('change', () => {
+    if (feld.value) einzeln.set(posten.id, feld.value);
+    else einzeln.delete(posten.id);
+    zeichneNeu();
+  });
+  return beschriftet(`${formatDatum(posten.datum)}, ${formatBetrag(posten.betrag)}`, feld, posten.notiz);
+}
+
+function zeichneErgebnisDesAuszugs({ stand, vorschlaege }) {
+  return el('section', { klasse: 'karte stapel' },
+    el('h2', {}, 'Kontoauszug gespeichert'),
+    ...zeichneSummen(stand),
+    leer('Die heruntergeladene Datei brauchst du nicht mehr, bitte lösche sie. Unter «Mehr» lässt '
+      + 'sich der Auszug als Ganzes zurücknehmen.'),
+    ...(vorschlaege.length ? [
+      el('h3', {}, 'Kommt jeden Monat vor'),
+      ...vorschlaege.map((v) => el('div', { klasse: 'zeile' },
+        el('span', {}, `${v.empfaenger}, ${formatBetrag(v.betrag)}`),
+        knopf('Als Rechnung anlegen', () => frageWiederkehrende(v)))),
+    ] : []),
+    el('div', { klasse: 'knoepfe' }, knopf('Schliessen', () => waehle({ ergebnis: null }))));
+}
+
+function frageWiederkehrende(vorschlag) {
+  const { empfaenger, betrag, faellig, kategorie } = vorschlag;
+  zeigeDialog({
+    titel: 'Monatliche Rechnung anlegen?',
+    inhalt: [el('p', {}, `${empfaenger}, ${formatBetrag(betrag)}, monatlich ab ${formatDatum(faellig)}.`)],
+    ok: 'Anlegen',
+    beiOk: async () => {
+      await aendere((daten, werk) => speichereRechnung(daten, {
+        empfaenger, betrag: betragFuerEingabe(betrag), faellig, kategorie, notiz: '', wiederholung: 'monatlich',
+      }, null, werk));
+      const { ergebnis } = zustand;
+      if (!ergebnis) return;
+      waehle({ ergebnis: { ...ergebnis, vorschlaege: ergebnis.vorschlaege.filter((v) => v !== vorschlag) } });
+    },
+  });
+}
+
+function zeichneAuszugVerwaltung() {
+  const auszug = letzterAuszug(zustand.daten);
+  const zuordnungen = aktive(zustand.daten.zuordnungen)
+    .sort((a, b) => a.haendler.localeCompare(b.haendler));
+  return [
+    el('h2', {}, 'Kontoauszug'),
+    leer(auszug ? `Zuletzt eingelesen: ${zeitraum(auszug)}, ${anzahlText(auszug.anzahl, 'Zahlung', 'Zahlungen')}.`
+      : 'Noch kein Kontoauszug eingelesen.'),
+    auszug?.gesperrt ? leer('Er lässt sich nicht mehr als Ganzes zurücknehmen, weil seither Einträge '
+      + 'daraus geändert, gelöscht oder beim Abgleich angepasst wurden.') : null,
+    auszug && !auszug.gesperrt ? el('div', { klasse: 'knoepfe' },
+      knopf('Auszug zurücknehmen', () => frage('Auszug zurücknehmen?',
+        `Alle Einträge aus dem Auszug ${zeitraum(auszug)} werden entfernt, damit bezahlte Rechnungen `
+          + 'sind wieder offen. Mit Abgleich gilt das für alle Geräte.', 'Zurücknehmen', async () => {
+          await aendere((daten, werk) => nimmAuszugZurueck(daten, auszug.id, werk));
+          if (zustand.tresor) waehle({ ergebnis: null });
+        }))) : null,
+    el('details', {},
+      el('summary', {}, `Gelernte Kategorien (${zuordnungen.length})`),
+      leer('Löschen ändert bestehende Buchungen nicht.'),
+      ...zuordnungen.map((z) => el('div', { klasse: 'zeile' },
+        el('span', {}, `${z.haendler} (${z.art === 'einnahme' ? 'Einnahme' : 'Ausgabe'}): ${z.kategorie}`),
+        knopf('Löschen', () => versuche(() => aendere((daten, werk) => loescheZuordnung(daten, z.id, werk))))))),
+  ].filter(Boolean);
+}
+
 // ---------- Mehr ----------
 
 function zeichneMehr() {
@@ -1339,6 +1622,7 @@ function zeichneMehr() {
           knopf('Sicherung herunterladen', () => versuche(ladeSicherungHerunter), 'haupt'),
           knopf('Sicherung einlesen', zeigeEinlesen))),
       el('section', { klasse: 'karte stapel' }, ...zeichneAbgleich()),
+      el('section', { klasse: 'karte stapel' }, ...zeichneAuszugVerwaltung()),
       el('section', { klasse: 'karte stapel' },
         el('h2', {}, 'Darstellung'),
         umschalter('Darstellung', [['auto', 'Automatisch'], ['hell', 'Hell'], ['dunkel', 'Dunkel']],

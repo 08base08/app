@@ -1,12 +1,12 @@
-// Zahlzeit-Fassung 2
+// Zahlzeit-Fassung 4
 // Führt zwei Datenbestände zusammen, ohne Netz, Uhr und Seite.
 //
 // Je Eintrag gilt die neuere Änderung. Das Ergebnis ist jedem Ausgangsbestand überlegen:
 // Nochmaliges Zusammenführen ändert darum nichts mehr, und die Reihenfolge ist egal.
 
 import {
-  ANFANG, formatBetrag, formatDatum, formatMonat, gleicherRhythmus, leereDaten, reihenKennung,
-  zeitNach,
+  ANFANG, AUS_AUSZUG, LISTEN, formatBetrag, formatDatum, formatMonat, gleicherRhythmus, leereDaten,
+  reihenKennung, zeitNach,
 } from './rechnen.js';
 
 const ordne = (a, b) => (a < b ? -1 : Number(a > b));
@@ -25,22 +25,12 @@ export function gemeinsam(daten) {
   return {
     ...leereDaten(ANFANG),
     ersetztAm: daten.ersetztAm,
-    rechnungen: sortiert(daten.rechnungen),
-    buchungen: sortiert(daten.buchungen),
-    budgets: sortiert(daten.budgets),
+    ...Object.fromEntries(LISTEN.map((art) => [art, sortiert(daten[art])])),
   };
 }
 
 export function gleicherBestand(a, b) {
   return alsText(gemeinsam(a)) === alsText(gemeinsam(b));
-}
-
-// Zeitpunkt der letzten Änderung in allen genannten Beständen.
-export function neusterZeitpunkt(...bestaende) {
-  return bestaende
-    .flatMap((d) => [d.ersetztAm ?? ANFANG,
-      ...[...d.rechnungen, ...d.buchungen, ...d.budgets].map((s) => s.geaendert)])
-    .reduce((a, b) => (a > b ? a : b), ANFANG);
 }
 
 // Grösser als null: «x» gilt. Eine von selbst entstandene Folgerechnung, die niemand angefasst
@@ -52,7 +42,8 @@ function vergleiche(x, y) {
     || ordne(alsText(x), alsText(y));
 }
 
-const inhalt = (satz) => alsText({ ...satz, geaendert: null, unberuehrt: null });
+// Mit welchem Auszug eine Buchung kam, ist kein Unterschied.
+const inhalt = (satz) => alsText({ ...satz, geaendert: null, unberuehrt: null, auszug: null });
 const geloescht = ({ id, geaendert }) => ({ id, geaendert, geloescht: true });
 const nachId = (liste) => new Map(liste.map((s) => [s.id, s]));
 
@@ -61,9 +52,7 @@ const nachId = (liste) => new Map(liste.map((s) => [s.id, s]));
 function neueSeite(daten, seit, bekannte = null) {
   const zaehlt = (s) => seit === null || s.geaendert > seit || (bekannte !== null && !bekannte.has(s.id));
   return {
-    rechnungen: nachId(daten.rechnungen.filter(zaehlt)),
-    buchungen: nachId(daten.buchungen.filter(zaehlt)),
-    budgets: nachId(daten.budgets.filter(zaehlt)),
+    ...Object.fromEntries(LISTEN.map((art) => [art, nachId(daten[art].filter(zaehlt))])),
     alleBuchungen: nachId(daten.buchungen),
     verwiesen: new Set(daten.rechnungen.map((r) => r.folgeId).filter(Boolean)),
   };
@@ -212,6 +201,44 @@ function verbindeBuchungen(seiten, rechnungen) {
   return buchungen;
 }
 
+// Zahlungen aus dem Kontoauszug, die beide Geräte verschieden behandelt haben. Wo die ältere
+// Änderung gilt, wird ihr Zeitpunkt nachgezogen, damit der nächste Abgleich dasselbe ergibt.
+function verbindeZahlungen(seiten, rechnungen, buchungen, hinweise) {
+  const besteht = (id) => buchungen.has(id) && !buchungen.get(id).geloescht;
+  const name = (id) => bezeichnung('buchungen', buchungen.get(id));
+  for (const [id, satz] of buchungen) {
+    const beide = seiten.map((s) => s.buchungen.get(id)).filter(Boolean);
+    const zugeordnet = beide.filter((s) => s.statt && besteht(s.statt)).sort(vergleiche);
+    if (zugeordnet.length === 2 && zugeordnet[0].statt !== zugeordnet[1].statt) {
+      hinweise.add(`${name(zugeordnet[0].statt)} und ${name(zugeordnet[1].statt)}: derselben Zahlung `
+        + 'zugeordnet, bitte eine davon löschen');
+    }
+    // Ein Gerät hat die Zahlung zugeordnet, das andere hat sie als neue Buchung erfasst.
+    if (!satz.geloescht && !satz.wiederholt && zugeordnet.length) {
+      buchungen.set(id, { ...zugeordnet.at(-1), geaendert: zeitNach(satz.geaendert, satz.geaendert) });
+    }
+    // Die Rechnung gilt vom anderen Gerät und ist dort offen: Die Zahlung wird wieder angeboten.
+    const offene = satz.statt && !besteht(satz.statt) && seiten
+      .map((s) => rechnungen.get(s.alleBuchungen.get(satz.statt)?.rechnungId))
+      .some((r) => r && !r.geloescht && r.bezahltAm === null);
+    if (offene) {
+      buchungen.set(id, {
+        ...geloescht({ id, geaendert: zeitNach(satz.geaendert, satz.geaendert) }), freigegeben: true,
+      });
+    }
+  }
+  // Ein Gerät hat die Sammelbuchung aufgeteilt, das andere nicht: Die aufgeteilte gilt.
+  const aufgeteilte = new Set([...buchungen.values()]
+    .filter((b) => b.id.startsWith(AUS_AUSZUG) && b.id.includes('#') && !b.freigegeben)
+    .map((b) => b.id.replace(/#\d+$/, '')));
+  for (const id of aufgeteilte) {
+    if (besteht(id)) {
+      const { geaendert } = buchungen.get(id);
+      buchungen.set(id, geloescht({ id, geaendert: zeitNach(geaendert, geaendert) }));
+    }
+  }
+}
+
 function verbindeBudgets(seiten, hinweise) {
   const budgets = neuere(seiten[0].budgets, seiten[1].budgets);
   const gueltige = new Map();
@@ -234,24 +261,28 @@ function bezeichnung(art, satz) {
   if (art === 'buchungen') {
     return `Buchung ${satz.haendler} vom ${formatDatum(satz.datum)}, ${formatBetrag(satz.betrag)}`;
   }
+  if (art === 'zuordnungen') return `Kategorie für ${satz.haendler}`;
   return `Budget ${satz.kategorie} ${formatMonat(satz.monat)}`;
 }
 
 // Einträge, die seit dem letzten gemeinsamen Stand auf beiden Seiten verschieden geändert sind.
 // Ohne gemeinsamen Stand gilt jeder Unterschied als solcher.
 function sammleKonflikte(seiten, basis, hinweise) {
-  for (const art of ['rechnungen', 'buchungen', 'budgets']) {
+  const zahlungen = new Set();
+  for (const art of ['rechnungen', 'buchungen', 'budgets', 'zuordnungen']) {
     const frueher = nachId(basis?.[art] ?? []);
     for (const [id, a] of seiten[0][art]) {
       const b = seiten[1][art].get(id);
       if (!b || a.unberuehrt || b.unberuehrt || a.rechnungId || b.rechnungId) continue;
-      if (inhalt(a) === inhalt(b)) continue;
+      if ((a.geloescht && b.geloescht) || inhalt(a) === inhalt(b)) continue;
       const alt = frueher.get(id);
       if (alt && [a, b].some((s) => inhalt(s) === inhalt(alt))) continue;
       const vorhandene = [a, b].filter((s) => !s.geloescht).sort(vergleiche).at(-1);
-      hinweise.add(bezeichnung(art, vorhandene));
+      (id.startsWith(AUS_AUSZUG) ? zahlungen : hinweise).add(bezeichnung(art, vorhandene));
     }
   }
+  if (zahlungen.size > 3) hinweise.add(`${zahlungen.size} Buchungen aus dem Kontoauszug`);
+  else zahlungen.forEach((text) => hinweise.add(text));
 }
 
 // ---------- Zusammenführen ----------
@@ -271,12 +302,18 @@ export function fuehreZusammen(a, b, basis = null, bekannte = null) {
   sammleKonflikte(seiten, basis, hinweise);
   const rechnungen = verbindeRechnungen(seiten, vorrang, hinweise);
   const buchungen = verbindeBuchungen(seiten, rechnungen);
+  verbindeZahlungen(seiten, rechnungen, buchungen, hinweise);
   const budgets = verbindeBudgets(seiten, hinweise);
+  // Beide haben je Händler oder Auszug dieselbe Kennung, darum genügt die neuere Änderung.
+  const [zuordnungen, auszuege] = ['zuordnungen', 'auszuege']
+    .map((art) => neuere(seiten[0][art], seiten[1][art]));
   const daten = gemeinsam({
     ersetztAm: (ersetzt > 0 ? a : b).ersetztAm,
     rechnungen: [...rechnungen.values()],
     buchungen: [...buchungen.values()],
     budgets: [...budgets.values()],
+    zuordnungen: [...zuordnungen.values()],
+    auszuege: [...auszuege.values()],
   });
   return { daten, konflikte: [...hinweise].sort(ordne) };
 }

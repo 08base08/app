@@ -1,4 +1,4 @@
-// Zahlzeit-Fassung 2
+// Zahlzeit-Fassung 4
 // Rechenregeln von Zahlzeit.
 // Greift nicht auf die Seite oder die Uhr zu: «heute», Zeitpunkt und neue IDs werden übergeben.
 // Beträge sind ganze Rappen, Kalenderdaten Texte wie 2027-01-31, Monate Texte wie 2027-01.
@@ -6,9 +6,14 @@
 // Funktionen, die etwas ändern, bearbeiten die übergebenen Daten direkt. Die Anzeige gibt
 // ihnen darum eine Kopie. «werk» enthält { zeit, neueId }.
 
-export const DATENVERSION = 2;
+export const DATENVERSION = 3;
 // Zeitpunkt vor jeder Änderung.
 export const ANFANG = '1970-01-01T00:00:00.000Z';
+// Alle Listen des Datenbestands. «zuordnungen» sind gelernte Kategorien je Händler,
+// «auszuege» die eingelesenen Kontoauszüge.
+export const LISTEN = ['rechnungen', 'buchungen', 'budgets', 'zuordnungen', 'auszuege'];
+// So beginnt die Kennung einer Buchung aus dem Kontoauszug, danach folgt die ZKB-Referenz.
+export const AUS_AUSZUG = 'zkb/';
 
 export const KATEGORIEN = [
   'Wohnen', 'Lebensmittel', 'Mobilität', 'Essen gehen', 'Shopping', 'Gesundheit',
@@ -135,6 +140,13 @@ export function zeitNach(vorher, zeit) {
   return zeit > vorher ? zeit : new Date(Date.parse(vorher) + 1).toISOString();
 }
 
+// Zeitpunkt der letzten Änderung in allen genannten Beständen.
+export function neusterZeitpunkt(...bestaende) {
+  return bestaende
+    .flatMap((d) => [d.ersetztAm ?? ANFANG, ...LISTEN.flatMap((art) => d[art].map((s) => s.geaendert))])
+    .reduce((a, b) => (a > b ? a : b), ANFANG);
+}
+
 // ---------- Datenbestand ----------
 
 // «ersetztAm»: Seit wann eine eingelesene Sicherung für alle Geräte gilt, sonst null.
@@ -146,6 +158,8 @@ export function leereDaten(zeit) {
     rechnungen: [],
     buchungen: [],
     budgets: [],
+    zuordnungen: [],
+    auszuege: [],
   };
 }
 
@@ -160,7 +174,7 @@ export function finde(liste, id) {
 }
 
 // Eine feste «id» darf einem gelöschten Eintrag gehören, er wird dann ersetzt.
-function hinzufuegen(liste, felder, werk, id = werk.neueId()) {
+export function hinzufuegen(liste, felder, werk, id = werk.neueId()) {
   const stelle = liste.findIndex((s) => s.id === id);
   const geaendert = stelle < 0 ? werk.zeit : zeitNach(liste[stelle].geaendert, werk.zeit);
   const satz = { id, geaendert, geloescht: false, ...felder };
@@ -184,11 +198,17 @@ export function reihenKennung(id) {
 }
 
 // Der Inhalt verschwindet, nur das Löschkennzeichen bleibt.
-function entfernen(liste, id, werk) {
-  const stelle = liste.findIndex((s) => s.id === id);
-  if (stelle < 0) return;
-  const geaendert = zeitNach(liste[stelle].geaendert, werk.zeit);
-  liste[stelle] = { id, geaendert, geloescht: true };
+export function entfernen(liste, id, werk) {
+  if (liste.some((s) => s.id === id)) kennzeichne(liste, id, {}, werk);
+}
+
+// Setzt ein Löschkennzeichen, auch für einen Eintrag, den es noch nicht gibt. Bei Buchungen aus
+// dem Kontoauszug sind diese Felder möglich:
+// «statt»: Die Zahlung steht schon in der Buchung mit dieser Kennung.
+// «freigegeben»: Beim nächsten Einlesen gilt die Zahlung wieder als neu.
+// «auszug»: Kennung des Auszugs, mit dem das Kennzeichen entstand.
+export function kennzeichne(liste, id, felder, werk) {
+  Object.assign(hinzufuegen(liste, felder, werk, id), { geloescht: true });
 }
 
 // Mehr Monate haben die erlaubten 200 Jahre nicht.
@@ -197,7 +217,7 @@ const FAELLIGKEITEN_HOECHSTENS = 2400;
 // Rechnet einen Bestand der Version 1 um. Dort stand in «uebersprungen» nur, wie viele
 // Fälligkeiten nach einer Rechnung gelöscht sind, neu stehen ihre Nummern da.
 // Passt etwas nicht, bleibt die alte Version stehen und «pruefeDaten» lehnt ab.
-function hebeAn(daten) {
+function hebeAufZwei(daten) {
   const listen = [daten.rechnungen, daten.buchungen, daten.budgets];
   if (!listen.every((liste) => Array.isArray(liste) && liste.every((s) => s && typeof s === 'object'))) return;
   for (const satz of listen.flat()) {
@@ -210,13 +230,20 @@ function hebeAn(daten) {
     rechnung.geloeschteNummern = Array.from({ length: anzahl }, (_, i) => rechnung.nummer + 1 + i);
     delete rechnung.uebersprungen;
   }
-  Object.assign(daten, { version: DATENVERSION, ersetztAm: null });
+  Object.assign(daten, { version: 2, ersetztAm: null });
+}
+
+// Rechnet ältere Bestände schrittweise um. Version 2 kannte noch keinen Kontoauszug.
+export function hebeAn(daten) {
+  if (daten?.version === 1) hebeAufZwei(daten);
+  if (daten?.version === 2) Object.assign(daten, { version: 3, zuordnungen: [], auszuege: [] });
+  return daten;
 }
 
 // Prüft einen gelesenen Datenbestand, bevor er angezeigt wird oder etwas ersetzt.
-// Ein Bestand der Version 1 wird dabei umgerechnet.
+// Ein Bestand einer älteren Version wird dabei umgerechnet.
 export function pruefeDaten(daten) {
-  if (daten?.version === 1) hebeAn(daten);
+  hebeAn(daten);
   const text = (wert) => typeof wert === 'string';
   const betrag = (wert) => Number.isSafeInteger(wert) && wert >= 0 && wert <= HOECHSTBETRAG;
   // Wie bei der Eingabe: Name nicht leer, Betrag grösser als null. Nur ein Budget darf null sein.
@@ -226,6 +253,8 @@ export function pruefeDaten(daten) {
   const datum = (wert) => text(wert) && istDatum(wert);
   const liste = (saetze, pruefung) => Array.isArray(saetze) && saetze.every((s) => (
     s && text(s.id) && text(s.geaendert) && istZeitpunkt(s.geaendert)
+    && [s.statt, s.auszug].every((wert) => wert === undefined || text(wert))
+    && (s.freigegeben === undefined || typeof s.freigegeben === 'boolean')
     && (s.geloescht === true || (s.geloescht === false && pruefung(s)))
   ));
 
@@ -258,6 +287,16 @@ export function pruefeDaten(daten) {
     && liste(daten.budgets, (b) => (
       text(b.monat) && istMonat(b.monat) && AUSGABEKATEGORIEN.includes(b.kategorie)
       && betrag(b.betrag)
+    ))
+    && liste(daten.zuordnungen, (z) => (
+      ['einnahme', 'ausgabe'].includes(z.art) && name(z.haendler) && KATEGORIEN.includes(z.kategorie)
+    ))
+    && liste(daten.auszuege, (a) => (
+      datum(a.von) && datum(a.bis) && Number.isInteger(a.anzahl) && a.anzahl >= 0
+      && [a.rechnungen, a.wieder].every((ids) => Array.isArray(ids) && ids.every(text))
+      && Array.isArray(a.gelernt) && a.gelernt.every((g) => (
+        g && text(g.id) && (g.vorher === null || KATEGORIEN.includes(g.vorher))
+      ))
     ));
   if (!gut) throw new EingabeFehler('Der Inhalt ist kein gültiger Datenbestand von Zahlzeit.');
   if (!verknuepfungenStimmen(daten)) {
@@ -276,8 +315,7 @@ function verknuepfungenStimmen(daten) {
   const buchungen = new Map(daten.buchungen.map((b) => [b.id, b]));
   const vorhandene = aktive(daten.rechnungen);
   const budgets = aktive(daten.budgets);
-  return [daten.rechnungen, daten.buchungen, daten.budgets]
-    .every((liste) => verschieden(liste.map((s) => s.id)))
+  return LISTEN.every((art) => verschieden(daten[art].map((s) => s.id)))
     && verschieden(budgets.map((b) => `${b.monat} ${b.kategorie}`))
     && verschieden(vorhandene.map((r) => r.folgeId).filter((id) => id !== null))
     && vorhandene.every((r) => {
@@ -481,6 +519,10 @@ export function nimmZahlungZurueck(daten, id, werk, bearbeiteteFolgeEntfernen = 
     entfernen(daten.rechnungen, rechnung.folgeId, werk);
   }
   entfernen(daten.buchungen, rechnung.buchungId, werk);
+  // Kam die Zahlung aus einem Kontoauszug, wird sie beim nächsten Einlesen wieder angeboten.
+  for (const { id: zahlung } of daten.buchungen.filter((b) => b.statt === rechnung.buchungId)) {
+    kennzeichne(daten.buchungen, zahlung, { freigegeben: true }, werk);
+  }
   Object.assign(rechnung, {
     geaendert: zeitNach(rechnung.geaendert, werk.zeit),
     bezahltAm: null, buchungId: null, folgeId: null,

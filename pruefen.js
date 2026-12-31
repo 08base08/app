@@ -1,4 +1,4 @@
-// Zahlzeit-Fassung 2
+// Zahlzeit-Fassung 4
 // Rechnet die Punkte unter «Fertig, wenn» im Browser nach, mit erfundenen Daten.
 // Gespeichert wird nur in einer eigenen Testdatenbank, die danach gelöscht wird.
 
@@ -18,7 +18,11 @@ import {
 } from './app.js';
 import { fuehreZusammen, gleicherBestand } from './zusammenfuehren.js';
 import {
-  gitSha, gleicheAb, leseZugang, neuesGithub, oeffneOnline, waehleStand,
+  NEU, WEGLASSEN, findeWiederkehrende, leseAuszug, letzterAuszug, neueWahl, nimmAuszugZurueck,
+  uebernehmeAuszug,
+} from './auszug.js';
+import {
+  gitSha,gleicheAb, leseZugang, neuesGithub, oeffneOnline, waehleStand,
 } from './abgleich.js';
 
 const ZEIT = '2026-12-30T08:00:00.000Z';
@@ -605,7 +609,7 @@ async function pruefeMaengel() {
   alte.uebersprungen = 1;
   const tresor = await neuerTresor(PASSWORT);
   const geoeffnet = pruefeDaten(await leseSicherung(await schreibeSicherung(tresor, alt), PASSWORT));
-  gleich('Bestand der Version 1 öffnet sich', [geoeffnet.version, offeneDaten(geoeffnet)], [2, ['2027-01-31']]);
+  gleich('Bestand der Version 1 öffnet sich', [geoeffnet.version, offeneDaten(geoeffnet)], [3, ['2027-01-31']]);
   bezahleRechnung(geoeffnet, alte.id, '2027-01-31', werk);
   gleich('Bestand der Version 1: der gelöschte Februar kommt nicht zurück',
     offeneDaten(geoeffnet), ['2027-03-31']);
@@ -1200,6 +1204,408 @@ async function pruefeAppMitKonflikt() {
   });
 }
 
+// ---------- Kontoauszug ----------
+
+const KOPF = ['Datum', 'Buchungstext', 'Whg', 'Betrag Detail', 'ZKB-Referenz', 'Referenznummer',
+  'Belastung CHF', 'Gutschrift CHF', 'Valuta', 'Saldo CHF', 'Zahlungszweck', 'Details'];
+const KARTE = 'Einkauf ZKB Visa Debit Card Nr. xxxx 0000, ';
+
+const feste = (tag, text, referenz, belastung, gutschrift, saldo, zweck = '') => (
+  [tag, text, '', '', referenz, '', belastung, gutschrift, tag, saldo, zweck, '']);
+const unterzeile = (text, betrag) => ['', text, 'CHF', betrag, '', '', '', '', '', '', '', ''];
+const alsCsv = (zeilen, kopf = KOPF) => `﻿${[kopf, ...zeilen]
+  .map((felder) => felder.map((wert) => `"${wert.replaceAll('"', '""')}"`).join(';')).join('\r\n')}\r\n`;
+
+const SAMMEL = feste('31.01.2027', 'Belastungen Mobile Banking (2)', 'L0001', '250.00', '', '5500.00');
+const VERSICHERUNG = unterzeile('Muster Versicherung, 8000 Zürich', '200.00');
+const LADEN = feste('29.01.2027', `${KARTE}Testladen Basel 4051`, 'L0002', '80.00', '', '5750.00');
+const MIETE = feste('24.01.2027', 'Belastung Dauerauftrag: Muster Immobilien', 'L0005', '1500.00', '', '800.00');
+const AELTERE = [
+  LADEN,
+  feste('28.01.2027', 'Gutschrift TWINT: Beispiel, Anna +41790000000', 'L0003', '', '30.00', '5830.00'),
+  feste('25.01.2027', 'Gutschrift Salär: Muster AG', 'L0004', '', '5000.00', '5800.00'),
+  MIETE,
+];
+const BEISPIEL = [
+  SAMMEL, VERSICHERUNG, unterzeile('Muster Verein', '50.00'),
+  ['30.01.2027', `${KARTE}Testladen Basel 4051`, '', '', '', '', '12.50', '', '', '', '', ''],
+  ...AELTERE,
+];
+const SUMME_FALSCH = [SAMMEL, VERSICHERUNG, unterzeile('Muster Verein', '40.00'), ...AELTERE];
+
+const januar = (daten) => betraege(daten, '2027-01', '2027-01-31');
+const NUR_AUSZUG = 'CHF 5’030.00 | CHF 1’830.00 | CHF 0.00 | CHF 3’200.00';
+const satz = (daten, id) => daten.buchungen.find((b) => b.id === id);
+
+function liesEin(daten, zeilen, uhrzeit = '10:00', waehle = () => {}) {
+  const wahl = neueWahl();
+  waehle(wahl);
+  const stand = uebernehmeAuszug(daten, leseAuszug(alsCsv(zeilen)), wahl, um(uhrzeit));
+  pruefeDaten(daten);
+  return stand;
+}
+
+// Beantwortet jede Frage mit dem ersten Treffer. Eine Antwort kann die nächste Frage auslösen.
+function mitTreffern(daten, zeilen) {
+  return (wahl) => {
+    for (;;) {
+      const { fragen } = uebernehmeAuszug(structuredClone(daten), leseAuszug(alsCsv(zeilen)), wahl, um('09:00'));
+      const frage = fragen.find((f) => f.antwort === null);
+      if (!frage) return;
+      wahl.antworten.set(frage.posten.id, frage.treffer[0].wert);
+    }
+  };
+}
+
+function meldungVon(text) {
+  try {
+    leseAuszug(text);
+    return 'angenommen';
+  } catch (fehler) {
+    return fehler instanceof EingabeFehler ? fehler.message : `Falsche Art: ${fehler}`;
+  }
+}
+
+function pruefeAuszugLesen() {
+  const zweck = 'Teil 1; Teil 2\r\nmit "Zeichen"';
+  const mitZweck = [...LADEN.slice(0, 10), zweck, ''];
+  gleich('Auszug: Strichpunkt, Zeilenumbruch und Anführungszeichen im Feld',
+    leseAuszug(alsCsv([mitZweck])).posten[0].notiz, zweck);
+  const mit = (zeile_, stelle, wert) => zeile_.map((w, i) => (i === stelle ? wert : w));
+  for (const [punkt, text, zeilennummer] of [
+    ['falsche Kopfzeile', alsCsv(BEISPIEL, mit(KOPF, 1, 'Text')), 1],
+    ['Datum 31.02.2027 nach mehrzeiligem Feld', alsCsv([mitZweck, mit(MIETE, 0, '31.02.2027')]), 4],
+    ['Betrag 12.345', alsCsv([LADEN, mit(MIETE, 6, '12.345')]), 3],
+    ['doppelte Referenz', alsCsv([LADEN, LADEN]), 3],
+    ['Belastung und Gutschrift zugleich', alsCsv([mit(LADEN, 7, '1.00')]), 2],
+    ['feste Buchung ohne Saldo', alsCsv([mit(LADEN, 9, '')]), 2],
+    ['Unterzeile ohne Buchung', alsCsv([VERSICHERUNG]), 2],
+    ['fehlendes Anführungszeichen', alsCsv([LADEN]).replace(/"\r\n$/, '\r\n'), 2],
+  ]) {
+    const meldung = meldungVon(text);
+    gleich(`Auszug abgelehnt, ${punkt}: Zeile genannt, kein Inhalt`,
+      [meldung.split(':')[0], /31\.02|12\.345|Testladen|L000/.test(meldung)], [`Zeile ${zeilennummer}`, false]);
+  }
+  gleich('Auszug: Saldokette geht auf', leseAuszug(alsCsv(BEISPIEL)).luecken, []);
+  gleich('Auszug: fehlt L0003, wird ab Zeile 6 gewarnt',
+    leseAuszug(alsCsv(BEISPIEL.filter((z) => z[4] !== 'L0003'))).luecken, [6]);
+
+  const viele = Array.from({ length: 1000 }, (_, i) => feste(
+    `${String(28 - (i % 28)).padStart(2, '0')}.01.2027`, `${KARTE}Laden ${i % 200} Basel 4051`,
+    `V${i}`, '1.00', '', `${i}.00`,
+  ));
+  const beginn = performance.now();
+  const stand = liesEin(leereDaten(ZEIT), viele);
+  const dauer = Math.round(performance.now() - beginn);
+  zeile('Auszug mit 1’000 Zeilen lesen und auswerten', stand.neue === 1000 && dauer <= 3000,
+    '1000 neue in höchstens 3000 ms', `${stand.neue} neue in ${dauer} ms`);
+}
+
+function pruefeAuszugUebernehmen() {
+  const daten = leereDaten(ZEIT);
+  const erster = liesEin(daten, BEISPIEL);
+  gleich('Auszug in leeren Bestand: 6 neue, 1 vorläufige', [erster.neue, erster.vorlaeufige], [6, 1]);
+  gleich('Auszug: Vorschau nennt Einnahmen und Ausgaben', [erster.einnahmen, erster.ausgaben], [503000, 183000]);
+  gleich('Auszug: Januar 2027', januar(daten), NUR_AUSZUG);
+  gleich('Auszug: Händlernamen', aktive(daten.buchungen).map((b) => b.haendler).sort(),
+    ['Beispiel, Anna', 'Muster AG', 'Muster Immobilien', 'Muster Verein', 'Muster Versicherung, Zürich', 'Testladen Basel']);
+  gleich('Auszug: Salär ist Einkommen, TWINT bitte prüfen', ['zkb/L0004', 'zkb/L0003'].map((id) => satz(daten, id).kategorie)
+    .concat(erster.gruppen.filter((g) => !g.pruefen).map((g) => g.name)), ['Einkommen', 'Sonstiges', 'Muster AG']);
+  const nochmals = liesEin(daten, BEISPIEL, '10:05');
+  gleich('Dieselbe Datei nochmals: 0 neue, 6 vorhandene, Zahlen gleich',
+    [nochmals.neue, nochmals.vorhandene, januar(daten)], [0, 6, NUR_AUSZUG]);
+
+  const spaeter = [
+    [...SAMMEL.slice(0, 9), '5487.50', '', ''], ...BEISPIEL.slice(1, 3),
+    feste('30.01.2027', `${KARTE}Testladen Basel 4051`, 'L0006', '12.50', '', '5737.50'), ...AELTERE,
+  ];
+  gleich('Vorläufige kommt als feste: genau 1 neue, Ausgaben 1’842.50',
+    [liesEin(daten, spaeter, '10:10').neue, januar(daten).split(' | ')[1]], [1, 'CHF 1’842.50']);
+
+  loescheBuchung(daten, 'zkb/L0002', um('10:15'));
+  const nachLoeschen = liesEin(daten, spaeter, '10:20');
+  gleich('Gelöschte Buchung kommt nicht zurück', [nachLoeschen.neue, nachLoeschen.frueher.length], [0, 1]);
+  gleich('Sie lässt sich bewusst wieder aufnehmen',
+    [liesEin(daten, spaeter, '10:25', (w) => w.wieder.add('zkb/L0002')).neue, satz(daten, 'zkb/L0002').betrag], [1, 8000]);
+
+  const zwillinge = leereDaten(ZEIT);
+  liesEin(zwillinge, [feste('29.01.2027', `${KARTE}Testladen`, 'L0007', '5.00', '', '95.00'),
+    feste('29.01.2027', `${KARTE}Testladen`, 'L0008', '5.00', '', '100.00')]);
+  gleich('Zwei gleiche Zahlungen mit L0007 und L0008: zwei Buchungen', aktive(zwillinge.buchungen).length, 2);
+
+  const ganze = leereDaten(ZEIT);
+  liesEin(ganze, SUMME_FALSCH);
+  gleich('Unterzeilen ergeben 240 statt 250: eine Buchung mit Hinweis',
+    [aktive(ganze.buchungen).length, satz(ganze, 'zkb/L0001').betrag, satz(ganze, 'zkb/L0001').notiz],
+    [5, 25000, 'Sammelbuchung, nicht aufgeteilt']);
+
+  const geheim = leereDaten(ZEIT);
+  liesEin(geheim, [...BEISPIEL.slice(0, -1), [...MIETE.slice(0, 10), 'Karte xxxx 0000, Tel. +41790000000', '']]);
+  gleich('Weder Karten- noch Telefonnummer gespeichert', /xxxx|790000000/.test(JSON.stringify(geheim)), false);
+
+  const bezahlt = leereDaten(ZEIT);
+  const miete = rechnung(bezahlt, '1500', '2027-01-25', 'monatlich', 'Muster Immobilien');
+  const abgewiesen = structuredClone(bezahlt);
+  gleich('Rechnung wird nie ohne Antwort bezahlt', liesEin(structuredClone(bezahlt), BEISPIEL).offen, 1);
+  liesEin(bezahlt, BEISPIEL, '10:00', mitTreffern(bezahlt, BEISPIEL));
+  gleich('Rechnung bestätigt: bezahlt am 24.01.2027, eine Ausgabe, Folge am 25.02.2027',
+    [miete.bezahltAm, aktive(bezahlt.buchungen).filter((b) => b.betrag === 150000).length,
+      januar(bezahlt).split(' | ')[1], offeneDaten(bezahlt)],
+    ['2027-01-24', 1, 'CHF 1’830.00', ['2027-02-25']]);
+  liesEin(abgewiesen, BEISPIEL, '10:00', (w) => w.antworten.set('zkb/L0005', NEU));
+  gleich('Rechnung abgelehnt: bleibt offen, Buchung erfasst',
+    [offeneDaten(abgewiesen), satz(abgewiesen, 'zkb/L0005').betrag], [['2027-01-25'], 150000]);
+  nimmZahlungZurueck(bezahlt, miete.id, um('10:05'));
+  gleich('Zahlung zurückgenommen: beim nächsten Einlesen wieder angeboten',
+    liesEin(structuredClone(bezahlt), BEISPIEL, '10:10').fragen.length, 1);
+
+  const vonHand = leereDaten(ZEIT);
+  buchung(vonHand, 'ausgabe', 'Lebensmittel', '80', '2027-01-28');
+  gleich('Von Hand erfasst und bestätigt: 5 neue, Ausgaben 1’830.00',
+    [liesEin(vonHand, BEISPIEL, '10:00', mitTreffern(vonHand, BEISPIEL)).neue, januar(vonHand).split(' | ')[1]],
+    [5, 'CHF 1’830.00']);
+
+  const mieten = (monate) => {
+    const neue = leereDaten(ZEIT);
+    liesEin(neue, monate.map((m, i) => feste(`24.${m}`, MIETE[1], `M${i}`, '1500.00', '', `${1000 + i * 1500}.00`)));
+    return findeWiederkehrende(neue, '2027-01-31', '2027-01-31').map((v) => [v.empfaenger, v.betrag, v.faellig]);
+  };
+  gleich('Drei Monate hintereinander: Vorschlag ab 24.02.2027', mieten(['01.2027', '12.2026', '11.2026']),
+    [['Muster Immobilien', 150000, '2027-02-24']]);
+  gleich('Zwei Monate allein: kein Vorschlag', mieten(['01.2027', '12.2026']), []);
+}
+
+function pruefeAuszugErkennen() {
+  const kauf = (text, referenz = 'L0020') => [feste('29.01.2027', text, referenz, '9.00', '', '91.00')];
+  for (const [text, name] of [
+    ['Musterladen Musterdorf 4321 0770', 'Musterladen Musterdorf'],
+    ['Musterkiosk 00000', 'Musterkiosk'],
+    ['Musterladen, CH-4321 007', 'Musterladen'],
+    ['3 Muster 7 Laden 0012', '3 Muster 7 Laden'],
+    ['4321 0770', '4321 0770'],
+    ['00000', '00000'],
+  ]) {
+    const [posten] = leseAuszug(alsCsv(kauf(KARTE + text))).posten;
+    gleich(`Händlername aus «${text}»`, [posten.name, posten.id, posten.betrag], [name, 'zkb/L0020', 900]);
+  }
+
+  const vorschlag = (daten, text) => liesEin(daten, kauf(text)).gruppen.map((g) => [g.kategorie, g.pruefen])[0];
+  for (const [kategorie, ...texte] of [
+    ['Essen gehen', 'Restaurant Muster', 'Muster PIZZERIA', 'Café Muster', 'Cafe Muster', 'Muster Bar 0770',
+      'Muster Take Away', 'Muster Take-Away'],
+    ['Mobilität', 'Parking Muster', 'Parkhaus Muster', 'Muster Tankstelle'],
+    ['Lebensmittel', 'Bäckerei Muster', 'Baeckerei Muster', 'Kiosk Muster', 'Coop Restaurant'],
+    ['Gesundheit', 'Muster Apotheke', 'Drogerie Muster', 'Coiffeur Muster'],
+    ['Freizeit', 'Hotel Muster', 'Kino Muster', 'Muster Fitness'],
+  ]) {
+    gleich(`Sicher erkannt als ${kategorie}: ${texte.join(', ')}`,
+      texte.map((text) => vorschlag(leereDaten(ZEIT), KARTE + text)), texte.map(() => [kategorie, false]));
+  }
+  const andere = [...['Barbara Muster', 'Bargeld Muster', 'Kinokiste', 'Musterbar', 'Barüber'].map((t) => KARTE + t),
+    'Belastung TWINT: Bar, Anna'];
+  gleich('Nur ganze Wörter und keine Personen: Barbara, Bargeld, Kinokiste, Musterbar, Barüber, Bar Anna',
+    andere.map((text) => vorschlag(leereDaten(ZEIT), text)), andere.map(() => ['Sonstiges', true]));
+
+  // Eigene Zuordnung, auch eine früher gelernte mit Nummern am Ende des Namens.
+  const eigene = leereDaten(ZEIT);
+  liesEin(eigene, kauf(`${KARTE}Pizzeria Muster`), '10:00', (w) => w.kategorien.set('ausgabe/pizzeriamuster', 'Shopping'));
+  const naechste = () => liesEin(structuredClone(eigene), kauf(`${KARTE}Pizzeria Muster 0770`, 'L0021'), '10:05')
+    .gruppen.map((g) => [g.kategorie, g.pruefen]);
+  gleich('Eigene Zuordnung geht dem Stichwort vor', naechste(), [['Shopping', false]]);
+  Object.assign(eigene.zuordnungen[0], { id: 'ausgabe/pizzeriamuster43210770', haendler: 'Pizzeria Muster 4321 0770' });
+  gleich('Früher mit Nummern gelernte Zuordnung gilt weiter', naechste(), [['Shopping', false]]);
+
+  const monate = leereDaten(ZEIT);
+  liesEin(monate, ['01.2027', '12.2026', '11.2026'].map((m, i) => (
+    feste(`24.${m}`, MIETE[1], `M${i}`, '1500.00', '', `${1000 + i * 1500}.00`))));
+  satz(monate, 'zkb/M2').haendler = 'Muster Immobilien 0770';
+  gleich('Wiederkehrendes auch mit früherem Namen samt Nummer',
+    findeWiederkehrende(monate, '2027-01-31', '2027-01-31').map((v) => v.empfaenger), ['Muster Immobilien']);
+
+  gleich('Einzahlung mit und ohne Währung ist eine Bargeldeinzahlung',
+    ['Einzahlung Noten', 'Einzahlung EUR Noten'].map((text) => {
+      const [{ typ, name, art }] = leseAuszug(alsCsv([feste('29.01.2027', text, 'L0022', '', '50.00', '150.00')])).posten;
+      return [typ, name, art];
+    }), [1, 2].map(() => ['bargeld', 'Bargeldeinzahlung', 'einnahme']));
+}
+
+function pruefeAuszugAbgleich() {
+  const lerne = (w) => w.kategorien.set('ausgabe/testladenbasel', 'Lebensmittel');
+  const beide = zweiGeraete();
+  liesEin(beide.a, BEISPIEL, '10:00', lerne);
+  liesEin(beide.b, BEISPIEL, '10:05', lerne);
+  const { daten: gemeinsame, konflikte } = vereine('Auszug auf beiden Geräten', beide.a, beide.b, beide.basis);
+  gleich('Auszug auf beiden Geräten: 6 Buchungen, kein Konflikt',
+    [aktive(gemeinsame.buchungen).length, januar(gemeinsame), konflikte], [6, NUR_AUSZUG, []]);
+
+  const gelernt = zweiGeraete();
+  liesEin(gelernt.a, BEISPIEL, '10:00', lerne);
+  const zweites = vereine('Gelernte Kategorie', gelernt.a, gelernt.b, gelernt.basis).daten;
+  const neuer = [feste('02.02.2027', `${KARTE}TESTLADEN Basel 4051`, 'L0010', '7.00', '', '5493.00')];
+  gleich('Gelernte Kategorie gilt auf dem zweiten Gerät ohne «bitte prüfen»',
+    liesEin(zweites, neuer, '10:30').gruppen.map((g) => [g.kategorie, g.unsicher]), [['Lebensmittel', false]]);
+
+  for (const [punkt, zeitA, zeitB] of [['zuerst', '10:00', '10:05'], ['danach', '10:05', '10:00']]) {
+    const { a, b, basis } = zweiGeraete((d) => rechnung(d, '1500', '2027-01-25', 'monatlich', 'Muster Immobilien'));
+    liesEin(a, BEISPIEL, zeitA, mitTreffern(a, BEISPIEL));
+    liesEin(b, BEISPIEL, zeitB, (w) => w.antworten.set('zkb/L0005', NEU));
+    const { daten } = vereine(`A ordnet ${punkt} die Rechnung zu, B erfasst normal`, a, b, basis);
+    gleich(`A ordnet ${punkt} zu: genau eine Ausgabe, Folge offen`,
+      [aktive(daten.buchungen).length, januar(daten).split(' | ')[1], offeneDaten(daten)],
+      [6, 'CHF 1’830.00', ['2027-02-25']]);
+
+    const sammel = zweiGeraete();
+    liesEin(sammel.a, BEISPIEL, zeitA);
+    liesEin(sammel.b, SUMME_FALSCH, zeitB);
+    const verbunden = vereine(`Nur A teilt ${punkt} die Sammelbuchung auf`, sammel.a, sammel.b, sammel.basis).daten;
+    gleich(`Nur A teilt ${punkt} auf: Die aufgeteilte gilt`,
+      [aktive(verbunden.buchungen).length, januar(verbunden)], [6, NUR_AUSZUG]);
+  }
+
+  const doppelt = zweiGeraete((d) => [buchung(d, 'ausgabe', 'Lebensmittel', '80', '2027-01-28'),
+    buchung(d, 'ausgabe', 'Freizeit', '80', '2027-01-29')]);
+  for (const [i, seite] of [doppelt.a, doppelt.b].entries()) {
+    liesEin(seite, BEISPIEL, '10:00', (w) => w.antworten.set('zkb/L0002', `buchung/${doppelt.eintrag[i].id}`));
+  }
+  const gemeldet = vereine('Verschieden zugeordnet', doppelt.a, doppelt.b, doppelt.basis).konflikte;
+  gleich('Verschieden zugeordnet: wird gemeldet', gemeldet.some((k) => k.includes('derselben Zahlung')), true);
+
+  // Bestände der Versionen 1 und 2, auch als gemerkter gemeinsamer Stand.
+  const alt = leereDaten(ZEIT);
+  buchung(alt, 'ausgabe', 'Freizeit', '20', '2027-01-10');
+  Object.assign(alt, { version: 2 });
+  delete alt.zuordnungen;
+  delete alt.auszuege;
+  const eins = { ...structuredClone(alt), version: 1 };
+  delete eins.ersetztAm;
+  for (const bestand of [alt, eins]) {
+    const [basis, a, b] = [0, 1, 2].map(() => pruefeDaten(structuredClone(bestand)));
+    liesEin(a, BEISPIEL);
+    const { daten } = waehleStand(b, a, basis, 'erstmals', ZEIT);
+    gleich(`Bestand der Version ${bestand.version} öffnen und abgleichen`,
+      [daten.version, aktive(daten.buchungen).length], [3, 7]);
+  }
+}
+
+function pruefeAuszugZuruecknehmen() {
+  // Was der Benutzer sieht, ohne Zeitpunkte und Löschkennzeichen.
+  const sichtbar = (daten) => [
+    aktive(daten.rechnungen).map((r) => [r.empfaenger, r.betrag, r.faellig, r.bezahltAm, r.wiederholung]),
+    aktive(daten.buchungen).map((b) => [b.haendler, b.betrag, b.datum, b.kategorie]),
+    aktive(daten.zuordnungen).map((z) => [z.haendler, z.kategorie]),
+  ].map((liste) => liste.map((s) => JSON.stringify(s)).sort());
+  const zwei = [feste('24.02.2027', MIETE[1], 'L0009', '1500.00', '', '4000.00'), ...BEISPIEL];
+  const { a, b, basis } = zweiGeraete((d) => {
+    rechnung(d, '1500', '2027-01-25', 'monatlich', 'Muster Immobilien');
+    buchung(d, 'ausgabe', 'Lebensmittel', '80', '2027-01-28');
+  });
+  liesEin(a, zwei, '10:00', (w) => {
+    mitTreffern(a, zwei)(w);
+    w.kategorien.set('ausgabe/musterverein', 'Freizeit');
+    w.einzeln.set('zkb/L0003', WEGLASSEN);
+  });
+  gleich('Zwei Zahlungen derselben Reihe zugeordnet', offeneDaten(a), ['2027-03-25']);
+  const online = vereine('Auszug vor dem Zurücknehmen', a, b, basis).daten;
+  const auszug = letzterAuszug(online);
+  gleich('Auszug lässt sich nach dem Abgleich auf dem anderen Gerät zurücknehmen', auszug.gesperrt, false);
+
+  const geaendert = structuredClone(online);
+  loescheBuchung(geaendert, 'zkb/L0004', um('11:00'));
+  gleich('Nach einer Änderung gesperrt', letzterAuszug(geaendert).gesperrt, true);
+
+  nimmAuszugZurueck(online, auszug.id, um('11:00'));
+  gleich('Zurücknehmen ergibt denselben sichtbaren Bestand', sichtbar(online), sichtbar(basis));
+  const danach = vereine('Nach dem Zurücknehmen', a, online, basis).daten;
+  gleich('Auch nach dem Abgleich', [sichtbar(danach), letzterAuszug(danach)], [sichtbar(basis), null]);
+  gleich('Danach lässt sich der Auszug neu einlesen', liesEin(danach, BEISPIEL, '12:00').anzahl, 6);
+}
+
+async function pruefeAppMitAuszug() {
+  // Ein Gerät, das bisher mit der Fassung 2 lief, samt gemerktem Stand.
+  const alt = () => {
+    const { zuordnungen, auszuege, ...rest } = leereDaten(ZEIT);
+    return { ...rest, version: 2 };
+  };
+  const boese = '<img src=x onerror=alert(1)>';
+  const zeilen = [feste('01.02.2027', `${KARTE}${boese}`, 'L0011', '1.00', '', '5499.00'), ...BEISPIEL];
+  await mitApp(neuesTestGithub(), { daten: alt(), zugang: testZugang(true), basis: alt() }, async (app) => {
+    const gespeichert = async () => pruefeDaten(await entschluessle(app.tresor, await app.speicher.lies()));
+    const zeigeVorschau = async () => {
+      app.klicke('Buchungen');
+      app.klicke('Kontoauszug einlesen');
+      const ablage = new DataTransfer();
+      ablage.items.add(new File([alsCsv(zeilen)], 'auszug.csv'));
+      app.dialog.querySelector('input').files = ablage.files;
+      app.bestaetige();
+      await warteBis('Vorschau', () => app.finde('Übernehmen'));
+    };
+    const laden = () => [...app.dialog.querySelectorAll('select')].find((f) => f.name === 'haendler ausgabe/testladenbasel');
+
+    await zeigeVorschau();
+    gleich('App: Vorschau zeigt Zahlen, der Händlername ist nur Text',
+      [app.dialog.textContent.includes('7 neue Buchungen'), app.dialog.textContent.includes(boese),
+        app.dialog.querySelectorAll('img').length], [true, true, 0]);
+
+    const felder = () => [...app.dialog.querySelectorAll('select')].filter((f) => f.name.startsWith('haendler '));
+    gleich('App: Händler zum Prüfen zuerst, nach Betrag absteigend', felder().map((f) => f.name.slice(9)),
+      ['ausgabe/musterimmobilien', 'ausgabe/musterversicherungzürich', 'ausgabe/testladenbasel',
+        'ausgabe/musterverein', 'einnahme/beispielanna', 'ausgabe/imgsrcxonerroralert1', 'einnahme/musterag']);
+    const erkannte = () => [...app.dialog.querySelectorAll('details')]
+      .find((d) => d.firstChild.textContent === 'Sicher erkannt: 1 Händler');
+    gleich('App: Sicher erkannte sind zugeklappt', [erkannte().open, erkannte().contains(felder().at(-1))], [false, true]);
+    await new Promise((fertig) => {
+      erkannte().addEventListener('toggle', fertig, { once: true });
+      erkannte().open = true;
+    });
+    felder().at(-1).value = 'Sonstiges';
+    felder().at(-1).dispatchEvent(new Event('change'));
+    gleich('App: Sicher erkannte lassen sich ändern und bleiben offen',
+      [erkannte().open, felder().at(-1).value], [true, 'Sonstiges']);
+
+    // So breit wie bei 375 Pixeln und so niedrig, dass gescrollt werden muss.
+    Object.assign(app.dialog.style, { width: '351px', maxHeight: '400px' });
+    const fuss = app.dialog.querySelector('.fuss');
+    const sichtbar = (stelle) => {
+      app.dialog.scrollTop = stelle;
+      const rand = app.dialog.getBoundingClientRect();
+      const lage = app.finde('Übernehmen').getBoundingClientRect();
+      return lage.top >= rand.top && lage.bottom <= rand.bottom;
+    };
+    const hoehe = app.dialog.scrollHeight;
+    gleich('App: «Übernehmen» ist oben, in der Mitte und unten sichtbar, der letzte Eintrag liegt darüber',
+      [hoehe > app.dialog.clientHeight, sichtbar(0), sichtbar(hoehe / 2), sichtbar(hoehe),
+        fuss.previousElementSibling.getBoundingClientRect().bottom <= fuss.getBoundingClientRect().top],
+      [true, true, true, true, true]);
+    Object.assign(app.dialog.style, { width: '', maxHeight: '' });
+    app.klicke('Abbrechen');
+    gleich('App: Abbrechen ändert nichts und leert die Vorschau',
+      [(await gespeichert()).buchungen.length, app.dialog.textContent], [0, '']);
+
+    await zeigeVorschau();
+    laden().value = 'Lebensmittel';
+    laden().dispatchEvent(new Event('change'));
+    const anderes = await gespeichert();
+    buchung(anderes, 'ausgabe', 'Freizeit', '5');
+    await app.speicher.schreibe(await verschluessle(app.tresor, anderes), (await app.speicher.lies()).iv);
+    app.bestaetige();
+    await warteBis('Konflikt', () => app.dialog.querySelector('.fehler')?.textContent);
+    await warteBis('Übernehmen', () => !app.finde('Übernehmen').disabled);
+    gleich('App: Änderung im anderen Fenster, nichts übernommen, Kategorie bleibt gewählt',
+      [(await gespeichert()).buchungen.length, laden().value], [1, 'Lebensmittel']);
+    app.bestaetige();
+    await app.dialogZu();
+    const danach = await gespeichert();
+    gleich('App: Übernehmen speichert alles auf einmal und zeigt das Ergebnis',
+      [danach.buchungen.length, danach.auszuege.length, satz(danach, 'zkb/L0002').kategorie,
+        app.text().includes('Kontoauszug gespeichert')], [8, 1, 'Lebensmittel', true]);
+
+    await zeigeVorschau();
+    app.sperre();
+    gleich('App: Sperren während der Vorschau leert die Seite', [app.dialog.open, app.dialog.textContent, app.text()],
+      [false, '', '']);
+  });
+}
+
 async function pruefeAlles() {
   const gesamt = document.getElementById('gesamt');
   gesamt.textContent = 'Prüfung läuft …';
@@ -1209,7 +1615,8 @@ async function pruefeAlles() {
     pruefeVorschau, pruefeDatenbestand, pruefeSicherungsablauf, pruefeWarteschlange, pruefeTresor,
     pruefeWiederherstellung, pruefeMaengel, pruefeZusammenfuehren, pruefeAbgleich,
     pruefeAbgleichFehler, pruefeSicherungUndAbgleich, pruefeDialog, pruefeAnzeige,
-    pruefeAppMitPause, pruefeAppMitKonflikt,
+    pruefeAppMitPause, pruefeAppMitKonflikt, pruefeAuszugLesen, pruefeAuszugUebernehmen,
+    pruefeAuszugErkennen, pruefeAuszugAbgleich, pruefeAuszugZuruecknehmen, pruefeAppMitAuszug,
   ]) {
     try {
       await pruefung();
