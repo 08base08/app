@@ -1,14 +1,16 @@
-// Zahlzeit-Fassung 5
+// Zahlzeit-Fassung 8
 // Rechnet für den Assistenten: Was fällt auf, was kommt immer wieder, was ist nicht zugeordnet?
 // Reine Funktionen wie in «rechnen.js»: Daten, Monat, «heute» und Zeitpunkt werden übergeben.
-// Das Ergebnis wird immer neu gerechnet und nie gespeichert. Nur «ordneUm» ändert Daten.
+// Das Ergebnis wird immer neu gerechnet und nie gespeichert. Daten ändern nur «ordneZu» und
+// «bestaetige», auf ausdrücklichen Wunsch des Benutzers.
 
 import {
-  AUSGABEKATEGORIEN, EingabeFehler, KATEGORIEN, UMBUCHUNG, aktive, formatAnteil, hinzufuegen,
-  monatVon, neusteZuerst, plusMonate, reihenKennung, summe, zeitNach,
+  EingabeFehler, OHNE_ZUORDNUNG, UMBUCHUNG, aktive, auswertung, faelligkeit, formatAnteil, hinzufuegen,
+  kategorienVon, monatVon, monatsStand, neusteZuerst, plusMonate, plusTage, reihenKennung, summe, zeitNach,
 } from './rechnen.js';
 import {
-  haendlerVon, istBargeldOderUmbuchung, letzterAuszug, naechsteFaelligkeit, ohneEndnummern, schluesselVon,
+  haendlerVon, istBargeldOderUmbuchung, istKettenregel, letzterAuszug, naechsteFaelligkeit, neueRegeln,
+  ohneEndnummern, schluesselVon,
 } from './auszug.js';
 
 // Abstand zur vorherigen Zahlung in Tagen. Im folgenden Kalendermonat reicht «folgemonatAb»,
@@ -26,9 +28,16 @@ const VERGLEICHSMONATE_MINDESTENS = 3;
 const MONATE = 12;
 const HAENDLER_HOECHSTENS = 20;
 
-const OHNE_ZUORDNUNG = 'Sonstiges';
+// So viele Tage nach dem erwarteten Termin gilt eine bestätigte Zahlung noch nicht als ausgeblieben.
+const AUSGEBLIEBEN_NACH = 45;
+// So viele Tage vor dem Termin zählt eine Zahlung schon dazu. Was früher kommt, ist etwas anderes.
+const VORLAUF = { monatlich: 10, vierteljaehrlich: 25, jaehrlich: 60 };
+// Eine offene Rechnung mit gleichem Betrag und so naher Fälligkeit ist dieselbe Zahlung.
+const RECHNUNG_NAHE = 14;
+
 // Wohin sich ein Händler zuordnen lässt.
-export const ZIELKATEGORIEN = [...AUSGABEKATEGORIEN.filter((k) => k !== OHNE_ZUORDNUNG), UMBUCHUNG];
+export const zielkategorien = (daten) => (
+  [...kategorienVon(daten).ausgaben.filter((k) => k !== OHNE_ZUORDNUNG), UMBUCHUNG]);
 
 // Zwölf Monate bis und mit «bis», neuster zuerst.
 const zwoelfMonate = (bis) => Array.from({ length: MONATE }, (_, i) => plusMonate(bis, -i));
@@ -59,6 +68,7 @@ function gruppiereNach(liste, schluessel) {
 // Vergleicht den Monat mit dem Durchschnitt der Monate davor. Der Monat der allerersten Buchung
 // ist meist unvollständig und zählt nicht. Verglichen wird ungerundet.
 export function vergleiche(daten, monat, heute) {
+  const kat = kategorienVon(daten);
   const erster = ersterMonat(daten);
   const belegte = new Set(aktive(daten.buchungen).map((b) => monatVon(b.datum)));
   const monate = zwoelfMonate(plusMonate(monat, -1)).filter((m) => belegte.has(m) && m !== erster);
@@ -78,9 +88,9 @@ export function vergleiche(daten, monat, heute) {
     return { name, betrag, schnitt, mehr: betrag - schnitt, abweichung, bisherige, buchungen, fruehere };
   };
   const ausgaben = ausgabenIn(daten, [monat, ...monate]);
-  const gruppen = gruppiereNach(ausgaben, (b) => b.kategorie);
+  const gruppen = gruppiereNach(ausgaben, (b) => kat.gueltig(b.kategorie));
   stand.gesamt = vergleich('Alle Ausgaben', ausgaben);
-  stand.kategorien = KATEGORIEN.filter((k) => gruppen.has(k)).map((k) => vergleich(k, gruppen.get(k)));
+  stand.kategorien = kat.alle.filter((k) => gruppen.has(k)).map((k) => vergleich(kat.name(k), gruppen.get(k)));
   stand.auffaellige = stand.kategorien
     .filter((k) => k.abweichung >= MEHR_MINDESTENS * monate.length
       && k.abweichung * 100 >= k.bisherige * MEHR_PROZENT)
@@ -154,17 +164,104 @@ function hatMehrereImMonat(zahlungen) {
   return new Set(zahlungen.map((b) => monatVon(b.datum))).size < zahlungen.length;
 }
 
+// Haben zwei Geräte dasselbe Abo mit verschiedenem Betrag bestätigt, gilt die neuste Antwort. Kommen
+// zwei ähnliche Beträge im selben Monat vor, sind es verschiedene Abos.
+function ohneDoppelte(abos, zahlungen) {
+  const behaltene = [];
+  for (const abo of [...abos].sort((a, b) => b.geaendert.localeCompare(a.geaendert) || a.id.localeCompare(b.id))) {
+    const eigenes = hatMehrereImMonat(zahlungen.filter((b) => hoechstensEinDrittel(abo, b)));
+    if (eigenes || !behaltene.some((x) => hoechstensEinDrittel(x, abo))) behaltene.push(abo);
+  }
+  return behaltene;
+}
+
+// Teilt die Zahlungen einer Stelle den bestätigten Abos zu, von der gemerkten Zahlung aus zuerst
+// rückwärts, dann vorwärts. So darf sich der Betrag nach und nach ändern. Ergibt { jeAbo, rest }.
+function teileZu(zahlungen, abos) {
+  const jeAbo = new Map(abos.map((abo) => [abo, []]));
+  const rest = new Set(zahlungen);
+  const gehe = (liste, passt) => {
+    const bezug = new Map(abos.map((abo) => [abo, abo]));
+    for (const b of liste) {
+      const [abo] = abos.filter((a) => passt(a, b) && hoechstensEinDrittel(bezug.get(a), b))
+        .sort((x, y) => Math.abs(bezug.get(x).betrag - b.betrag) - Math.abs(bezug.get(y).betrag - b.betrag));
+      if (!abo) continue;
+      bezug.set(abo, b);
+      jeAbo.get(abo).push(b);
+      rest.delete(b);
+    }
+  };
+  gehe([...zahlungen].reverse(), (abo, b) => b.datum <= abo.datum);
+  for (const liste of jeAbo.values()) liste.reverse();
+  gehe(zahlungen, (abo, b) => {
+    if (b.datum <= abo.datum || abo.zustand === 'beendet') return false;
+    const letzte = jeAbo.get(abo).at(-1)?.datum ?? abo.datum;
+    return abo.zustand === 'nicht'
+      || b.datum >= plusTage(faelligkeit(letzte, abo.wiederholung, 1), -VORLAUF[abo.wiederholung]);
+  });
+  return { jeAbo, rest: zahlungen.filter((b) => rest.has(b)) };
+}
+
+// Ein bestätigtes Abo führt sich selbst nach: Alles kommt aus der neusten Zahlung.
+function bestaetigterEintrag(abo, reihe, schluessel, heute) {
+  const { wiederholung } = abo;
+  const { betrag, datum, kategorie } = reihe.at(-1);
+  const terminAb = (tag) => {
+    let nummer = 1;
+    while (faelligkeit(datum, wiederholung, nummer) < tag) nummer += 1;
+    return faelligkeit(datum, wiederholung, nummer);
+  };
+  const ab = abo.weiterAb ?? '';
+  const monatsanfang = `${monatVon(heute)}-01`;
+  return {
+    id: abo.id, bestaetigt: true, ausgeblieben: heute > plusTage(terminAb(ab), AUSGEBLIEBEN_NACH),
+    schluessel, wiederholung, betrag, datum, kategorie, rechnung: false, schwankend: false,
+    name: haendlerVon(reihe.at(-1)), jahr: betrag * JE_JAHR[wiederholung],
+    faellig: terminAb(ab > monatsanfang ? ab : monatsanfang), buchungen: [...reihe].reverse(),
+  };
+}
+
+// Speichert die Antwort zu einem Eintrag aus «findeRegelmaessige»: «stimmt», «nicht» oder «beendet».
+// «weiterAb»: Ausgebliebenes läuft weiter, erwartet wird es wieder ab diesem Tag.
+export function bestaetige(daten, { id, name, betrag, datum, wiederholung }, zustand, werk, weiterAb = null) {
+  hinzufuegen(daten.bestaetigungen, {
+    art: 'abo', haendler: name, betrag, datum, wiederholung, zustand, weiterAb,
+  }, werk, id ?? `abo/${schluesselVon(name)}/${betrag}`);
+}
+
+// Bestätigtes, das im laufenden Monat fällig und noch nicht verbucht ist. Was schon als offene
+// Rechnung zählt, fehlt hier. «eintraege» kommen aus «findeRegelmaessige».
+export function erwarteteZahlungen(daten, heute, eintraege) {
+  const offene = aktive(daten.rechnungen).filter((r) => !r.bezahltAm);
+  const alsRechnung = (e) => offene.some((r) => (
+    schluesselVon(ohneEndnummern(r.empfaenger)) === e.schluessel
+    || (r.betrag === e.betrag && Math.abs(tageZwischen(r.faellig, e.faellig)) <= RECHNUNG_NAHE)));
+  const erwartete = eintraege.filter((e) => e.bestaetigt && !e.ausgeblieben
+    && monatVon(e.faellig) === monatVon(heute) && !alsRechnung(e))
+    .sort((a, b) => a.faellig.localeCompare(b.faellig) || a.name.localeCompare(b.name));
+  return { eintraege: erwartete, summe: summe(erwartete) };
+}
+
 // Stand von heute, unabhängig vom gewählten Monat.
 export function findeRegelmaessige(daten, heute) {
   const bisHeute = aktive(daten.buchungen).filter((b) => b.datum <= heute).sort(neusteZuerst).reverse();
   const zahlungen = bisHeute.filter((b) => b.art === 'ausgabe' && !istBargeldOderUmbuchung(b));
   const neusterMonat = bisHeute.length ? monatVon(bisHeute.at(-1).datum) : '';
   const jeHaendler = gruppiereNach(zahlungen, (b) => schluesselVon(haendlerVon(b)));
+  const abos = gruppiereNach(aktive(daten.bestaetigungen).filter((b) => b.art === 'abo'),
+    (b) => schluesselVon(ohneEndnummern(b.haendler)));
   const erkannte = [];
   const teurere = [];
-  for (const [schluessel, liste] of jeHaendler) {
-    const teurer = findeTeurer(liste, neusterMonat);
+  for (const [schluessel, alle] of jeHaendler) {
+    const { jeAbo, rest: liste } = teileZu(alle, ohneDoppelte(abos.get(schluessel) ?? [], alle));
+    const abgelehnte = new Set();
+    for (const [abo, reihe] of jeAbo) {
+      if (abo.zustand !== 'stimmt') reihe.forEach((b) => abgelehnte.add(b));
+      else if (reihe.length) erkannte.push(bestaetigterEintrag(abo, reihe, schluessel, heute));
+    }
+    const teurer = findeTeurer(alle.filter((b) => !abgelehnte.has(b)), neusterMonat);
     if (teurer) teurere.push(teurer);
+    if (!liste.length) continue;
     const ganze = findeReihe(liste, neusterMonat, hoechstensEinDrittel);
     let reihen = [ganze];
     if (!ganze && hatMehrereImMonat(liste)) {
@@ -176,7 +273,7 @@ export function findeRegelmaessige(daten, heute) {
 
   const eintraege = mitRechnungen(daten, erkannte, zahlungen)
     .sort((a, b) => b.jahr - a.jahr || a.name.localeCompare(b.name));
-  const jahr = eintraege.reduce((bisher, e) => bisher + e.jahr, 0);
+  const jahr = eintraege.reduce((bisher, e) => bisher + (e.ausgeblieben ? 0 : e.jahr), 0);
   return {
     eintraege, jahr, monat: Math.round(jahr / 12),
     teurere: teurere.sort((a, b) => b.imJahr - a.imJahr || a.name.localeCompare(b.name)),
@@ -226,50 +323,157 @@ export function verlauf(daten, monat) {
   return monate.map((m) => ({ monat: m, betrag: summe(jeMonat.get(m) ?? []) }));
 }
 
+// ---------- Statistik ----------
+
+function fasseZusammen(auswertungen) {
+  const gruppen = new Map();
+  auswertungen.forEach((a, i) => a.gruppen.forEach(({ name, betrag }) => {
+    const schluessel = name.toLowerCase();
+    if (!gruppen.has(schluessel)) {
+      gruppen.set(schluessel, { name, betrag: 0, jeMonat: auswertungen.map(() => 0) });
+    }
+    const gruppe = gruppen.get(schluessel);
+    gruppe.betrag += betrag;
+    gruppe.jeMonat[i] = betrag;
+  }));
+  return [...gruppen.values()].sort((a, b) => b.betrag - a.betrag || a.name.localeCompare(b.name));
+}
+
+// Zahlen für die Statistik: die letzten «anzahl» Monate bis und mit «monat», ohne die Zeit vor der
+// ersten Buchung und nach heute. Umbuchungen zählen nicht. Der Durchschnitt lässt den laufenden
+// Monat weg, solange es andere gibt.
+export function statistik(daten, monat, anzahl, heute) {
+  const jetzt = monatVon(heute);
+  const erster = aktive(daten.buchungen).reduce((m, b) => (b.datum.slice(0, 7) < m ? b.datum.slice(0, 7) : m), '9999-12');
+  const namen = Array.from({ length: anzahl }, (_, i) => plusMonate(monat, i + 1 - anzahl))
+    .filter((m) => m >= erster && m <= jetzt);
+  const kategorien = namen.map((m) => auswertung(daten, m, 'kategorie'));
+  const monate = namen.map((m, i) => {
+    const einnahmen = monatsStand(daten, m, heute).einnahmen;
+    const ausgaben = kategorien[i].gesamt;
+    return { monat: m, einnahmen, ausgaben, uebrig: einnahmen - ausgaben, laeuft: m === jetzt };
+  });
+  const total = (feld) => monate.reduce((s, m) => s + m[feld], 0);
+  const [einnahmen, ausgaben] = [total('einnahmen'), total('ausgaben')];
+  const ganze = monate.some((m) => !m.laeuft) ? monate.filter((m) => !m.laeuft) : monate;
+  return {
+    monate, einnahmen, ausgaben, uebrig: einnahmen - ausgaben,
+    schnitt: ganze.length ? Math.round(ganze.reduce((s, m) => s + m.ausgaben, 0) / ganze.length) : 0,
+    kategorien: fasseZusammen(kategorien),
+    haendler: fasseZusammen(namen.map((m) => auswertung(daten, m, 'haendler'))),
+  };
+}
+
 // ---------- Noch nicht zugeordnet ----------
 
 // Ausgaben aus Rechnungen zählen beim Anteil mit. Zuordnen lassen sie sich nur in der Rechnung.
 export function nichtZugeordnete(daten, monat) {
   const ausgaben = ausgabenIn(daten, zwoelfMonate(monat));
-  const buchungen = ausgaben.filter((b) => b.kategorie === OHNE_ZUORDNUNG);
+  const { gueltig } = kategorienVon(daten);
+  const buchungen = ausgaben.filter((b) => gueltig(b.kategorie) === OHNE_ZUORDNUNG);
   const [gesamt, betrag] = [summe(ausgaben), summe(buchungen)];
-  const jeHaendler = gruppiereNach(
-    buchungen.filter((b) => !b.rechnungId), (b) => schluesselVon(haendlerVon(b)),
-  );
+  const regeln = neueRegeln(daten);
+  const zuzuordnen = (b) => b.art === 'ausgabe' && !b.rechnungId && gueltig(b.kategorie) === OHNE_ZUORDNUNG;
+  // Aus allen Monaten, denn so viele wechseln beim Zuordnen.
+  const alle = gruppiereNach(aktive(daten.buchungen).filter(zuzuordnen), regeln.gruppeVon);
+  const haendler = [...gruppiereNach(buchungen.filter(zuzuordnen), regeln.gruppeVon)]
+    .map(([schluessel, liste]) => {
+      const { name, kettenname } = regeln.stelleVon(liste[0]);
+      const jeName = gruppiereNach(alle.get(schluessel), (b) => regeln.stelleVon(b).einzeln);
+      return {
+        schluessel, name: istKettenregel(schluessel) ? kettenname : name, betrag: summe(liste), buchungen: liste,
+        anzahl: alle.get(schluessel).length,
+        namen: [...jeName].map(([id, saetze]) => ({ schluessel: id, name: haendlerVon(saetze[0]) })),
+        vorschlag: gemeinsamerVorschlag(daten, regeln, [...jeName.values()]),
+      };
+    }).sort((a, b) => b.betrag - a.betrag || a.name.localeCompare(b.name));
   return {
     gesamt, betrag, anteil: formatAnteil(betrag, gesamt), buchungen,
-    haendler: [...jeHaendler].map(([schluessel, liste]) => ({
-      schluessel, name: haendlerVon(liste[0]), betrag: summe(liste), buchungen: liste,
-    })).sort((a, b) => b.betrag - a.betrag || a.name.localeCompare(b.name)).slice(0, HAENDLER_HOECHSTENS),
+    haendler: haendler.slice(0, HAENDLER_HOECHSTENS), vorschlaege: haendler.filter((h) => h.vorschlag),
   };
 }
 
-// Was «ordneUm» ändert: aus allen Monaten, aber nur, was in «Sonstiges» steht.
-function umzuordnende(daten, schluessel) {
-  return aktive(daten.buchungen).filter((b) => b.art === 'ausgabe' && b.kategorie === OHNE_ZUORDNUNG
-    && !b.rechnungId && schluesselVon(haendlerVon(b)) === schluessel);
+// Der Vorschlag gilt nur, wenn alle Namen dasselbe ergeben. «jeName» enthält Buchungen je Name.
+function gemeinsamerVorschlag(daten, regeln, jeName) {
+  const [erster, ...weitere] = jeName.map((liste) => regeln.vorschlag(liste[0], liste.map((b) => b.notiz)));
+  return zielkategorien(daten).includes(erster.kategorie)
+    && weitere.every((v) => v.kategorie === erster.kategorie) ? erster : null;
+}
+
+// Welche Regeln zu einer Buchung möglich sind: «kette» nur, wenn es mehrere Namen dazu gibt.
+export function regelnFuer(daten, buchung) {
+  const regeln = neueRegeln(daten);
+  const { einzeln, name, kette, kettenname } = regeln.stelleVon(buchung);
+  return {
+    einzeln: { schluessel: einzeln, name },
+    kette: regeln.besteht(kette) ? { schluessel: kette, name: kettenname } : null,
+  };
+}
+
+// Was «ordneZu» ändert: aus allen Monaten, aber nur, was in «Sonstiges» oder in der bisherigen
+// Kategorie steht. Namen einer Kette mit einer abweichenden eigenen Regel bleiben als Ausnahme.
+// Eigene Regeln mit der bisherigen Kategorie ziehen mit.
+function umzuordnende(daten, regel, bisher) {
+  const { gueltig } = kategorienVon(daten);
+  const regeln = neueRegeln(daten);
+  const [stand, mitziehende, ausnahmen, namen] = [[], new Set(), new Set(), new Set()];
+  const passende = aktive(daten.buchungen).filter((b) => {
+    const { einzeln, kette } = regeln.stelleVon(b);
+    return regel === einzeln || regel === kette;
+  });
+  let anzeige = regeln.gelernte.get(regel)?.haendler;
+  for (const b of passende.sort(neusteZuerst)) {
+    const { einzeln, kette, name, kettenname } = regeln.stelleVon(b);
+    anzeige ??= regel === kette ? kettenname : name;
+    const eigene = regel === kette ? regeln.gelernte.get(einzeln) : null;
+    if (eigene && eigene.kategorie !== bisher) {
+      ausnahmen.add(name);
+      continue;
+    }
+    if (eigene) mitziehende.add(eigene.id);
+    if (b.rechnungId || ![OHNE_ZUORDNUNG, bisher].includes(gueltig(b.kategorie))) continue;
+    stand.push(b);
+    namen.add(name);
+  }
+  return { buchungen: stand, mitziehende, ausnahmen: [...ausnahmen], namen: [...namen], anzeige };
 }
 
 // Angaben für die Rückfrage. «sperrtAuszug»: Der letzte Kontoauszug lässt sich danach nicht
 // mehr als Ganzes zurücknehmen.
-export function pruefeUmordnen(daten, schluessel) {
-  const buchungen = umzuordnende(daten, schluessel);
+export function pruefeUmordnen(daten, regel, bisher = OHNE_ZUORDNUNG) {
+  const { buchungen, namen, ausnahmen } = umzuordnende(daten, regel, bisher);
   const auszug = letzterAuszug(daten);
+  const umgeordnet = new Set((auszug?.umgeordnet ?? []).map((u) => u.id));
   return {
-    anzahl: buchungen.length,
-    sperrtAuszug: Boolean(auszug) && !auszug.gesperrt && buchungen.some((b) => b.auszug === auszug.id),
+    anzahl: buchungen.length, namen, ausnahmen,
+    sperrtAuszug: Boolean(auszug) && !auszug.gesperrt
+      && buchungen.some((b) => b.auszug === auszug.id || umgeordnet.has(b.id)),
   };
 }
 
-// Ordnet alle Ausgaben des Händlers in «Sonstiges» neu zu und lernt das wie beim Kontoauszug.
-export function ordneUm(daten, schluessel, kategorie, werk) {
-  if (!ZIELKATEGORIEN.includes(kategorie)) throw new EingabeFehler('Bitte eine Kategorie wählen.');
-  const buchungen = umzuordnende(daten, schluessel).sort(neusteZuerst);
-  if (!buchungen.length) throw new EingabeFehler('Von diesem Händler ist nichts mehr zuzuordnen.');
-  const haendler = haendlerVon(buchungen[0]);
-  for (const b of buchungen) {
-    Object.assign(b, { kategorie, geaendert: zeitNach(b.geaendert, werk.zeit) });
+// Ordnet die Buchungen einer Regel zu und lernt sie wie beim Kontoauszug. «regel» ist die Kennung
+// eines Namens oder einer Kette. Ergibt die Anzahl geänderter Buchungen.
+export function ordneZu(daten, regel, kategorie, werk, bisher = OHNE_ZUORDNUNG, mindestens = 0) {
+  if (!kategorienVon(daten).alle.includes(kategorie)) throw new EingabeFehler('Bitte eine Kategorie wählen.');
+  const { buchungen, mitziehende, anzeige } = umzuordnende(daten, regel, bisher);
+  if (!anzeige || buchungen.length < mindestens) throw new EingabeFehler('Von diesem Händler ist nichts mehr zuzuordnen.');
+  const regeln = daten.zuordnungen.filter((z) => mitziehende.has(z.id));
+  for (const satz of [...buchungen, ...regeln]) {
+    Object.assign(satz, { kategorie, geaendert: zeitNach(satz.geaendert, werk.zeit) });
   }
-  hinzufuegen(daten.zuordnungen, { art: 'ausgabe', haendler, kategorie }, werk, `ausgabe/${schluessel}`);
+  const art = regel.split('/').at(istKettenregel(regel) ? 1 : 0);
+  hinzufuegen(daten.zuordnungen, { art, haendler: anzeige, kategorie }, werk, regel);
   return buchungen.length;
+}
+
+// Wie «ordneZu», für Ausgaben in «Sonstiges».
+export function ordneUm(daten, regel, kategorie, werk) {
+  if (!zielkategorien(daten).includes(kategorie)) throw new EingabeFehler('Bitte eine Kategorie wählen.');
+  return ordneZu(daten, regel, kategorie, werk, OHNE_ZUORDNUNG, 1);
+}
+
+// «gewaehlte» sind die vom Benutzer bestätigten Einträge { schluessel, vorschlag }.
+export function uebernehmeVorschlaege(daten, gewaehlte, werk) {
+  return gewaehlte.reduce((anzahl, { schluessel, vorschlag }) => (
+    anzahl + ordneUm(daten, schluessel, vorschlag.kategorie, werk)), 0);
 }

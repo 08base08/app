@@ -1,4 +1,4 @@
-// Zahlzeit-Fassung 5
+// Zahlzeit-Fassung 8
 // Rechenregeln von Zahlzeit.
 // Greift nicht auf die Seite oder die Uhr zu: «heute», Zeitpunkt und neue IDs werden übergeben.
 // Beträge sind ganze Rappen, Kalenderdaten Texte wie 2027-01-31, Monate Texte wie 2027-01.
@@ -6,23 +6,40 @@
 // Funktionen, die etwas ändern, bearbeiten die übergebenen Daten direkt. Die Anzeige gibt
 // ihnen darum eine Kopie. «werk» enthält { zeit, neueId }.
 
-export const DATENVERSION = 3;
+export const DATENVERSION = 5;
 // Zeitpunkt vor jeder Änderung.
 export const ANFANG = '1970-01-01T00:00:00.000Z';
-// Alle Listen des Datenbestands. «zuordnungen» sind gelernte Kategorien je Händler,
-// «auszuege» die eingelesenen Kontoauszüge.
-export const LISTEN = ['rechnungen', 'buchungen', 'budgets', 'zuordnungen', 'auszuege'];
+// Alle Listen des Datenbestands. «zuordnungen» sind gelernte Regeln je Händler oder Kette,
+// «auszuege» die eingelesenen Kontoauszüge. «kategorien» enthält nur eigene, umbenannte und
+// gelöschte Kategorien, «bestaetigungen» die Antworten zu Wiederkehrendem und Rechnungsreihen.
+// «vorgaben» sind Einstellungen, die auf allen Geräten gelten, zurzeit nur die Vorlaufzeit.
+// «mails» merkt sich zu Mails aus Gmail nur eine unlesbare Kennung und den Zustand.
+export const LISTEN = [
+  'rechnungen', 'buchungen', 'budgets', 'zuordnungen', 'auszuege', 'kategorien', 'bestaetigungen',
+  'vorgaben', 'mails',
+];
+const MAILZUSTAENDE = ['uebernommen', 'ausgeblendet'];
+const VORLAUF = 'vorlauf';
+const VORLAUF_ZU_BEGINN = 3;
+export const VORLAUF_HOECHSTENS = 14;
 // So beginnt die Kennung einer Buchung aus dem Kontoauszug, danach folgt die ZKB-Referenz.
 export const AUS_AUSZUG = 'zkb/';
 
+// Mitgelieferte Kategorien. Der Name hier ist zugleich ihre Kennung und bleibt es beim Umbenennen.
 export const KATEGORIEN = [
-  'Wohnen', 'Lebensmittel', 'Mobilität', 'Essen gehen', 'Shopping', 'Gesundheit',
-  'Versicherungen', 'Freizeit', 'Telefon & Internet', 'Steuern', 'Einkommen',
+  'Wohnen', 'Lebensmittel', 'Mobilität', 'Tanken', 'Essen gehen', 'Shopping', 'Gesundheit',
+  'Versicherungen', 'Freizeit', 'Telefon & Internet', 'Steuern', 'Spenden', 'Bargeld', 'Einkommen',
   'Umbuchungen', 'Sonstiges',
 ];
 export const UMBUCHUNG = 'Umbuchungen';
+export const OHNE_ZUORDNUNG = 'Sonstiges';
+// Lassen sich weder umbenennen noch löschen.
+export const FESTE_KATEGORIEN = ['Einkommen', UMBUCHUNG, OHNE_ZUORDNUNG];
+const EIGENE = 'eigen/';
+const KATEGORIENAME_HOECHSTENS = 40;
 // Für Rechnungen und Budgets: ohne die Kategorien, die keine Ausgaben sind.
-export const AUSGABEKATEGORIEN = KATEGORIEN.filter((k) => k !== 'Einkommen' && k !== UMBUCHUNG);
+const istAusgabekategorie = (id) => id !== 'Einkommen' && id !== UMBUCHUNG;
+export const AUSGABEKATEGORIEN = KATEGORIEN.filter(istAusgabekategorie);
 
 export const WIEDERHOLUNGEN = {
   keine: 'Keine',
@@ -160,6 +177,10 @@ export function leereDaten(zeit) {
     budgets: [],
     zuordnungen: [],
     auszuege: [],
+    kategorien: [],
+    bestaetigungen: [],
+    vorgaben: [],
+    mails: [],
   };
 }
 
@@ -233,10 +254,16 @@ function hebeAufZwei(daten) {
   Object.assign(daten, { version: 2, ersetztAm: null });
 }
 
-// Rechnet ältere Bestände schrittweise um. Version 2 kannte noch keinen Kontoauszug.
+// Rechnet ältere Bestände schrittweise um. Version 2 kannte noch keinen Kontoauszug, Version 3
+// weder eigene Kategorien noch Bestätigungen, Version 4 weder Vorlaufzeit noch IBAN und Referenz.
+// «mails» kam zur Version 5 dazu, bevor sie in Betrieb ging, und darf darum fehlen.
+// Buchungen, Rechnungen und ihre Zeitpunkte bleiben, wie sie sind.
 export function hebeAn(daten) {
   if (daten?.version === 1) hebeAufZwei(daten);
   if (daten?.version === 2) Object.assign(daten, { version: 3, zuordnungen: [], auszuege: [] });
+  if (daten?.version === 3) Object.assign(daten, { version: 4, kategorien: [], bestaetigungen: [] });
+  if (daten?.version === 4) Object.assign(daten, { version: 5, vorgaben: [] });
+  if (daten?.version === 5) daten.mails ??= [];
   return daten;
 }
 
@@ -251,7 +278,10 @@ export function pruefeDaten(daten) {
   const zahlung = (wert) => betrag(wert) && wert > 0;
   const verweis = (wert) => wert === null || text(wert);
   const datum = (wert) => text(wert) && istDatum(wert);
-  const liste = (saetze, pruefung) => Array.isArray(saetze) && saetze.every((s) => (
+  // Eine eigene Kategorie darf fehlen oder gelöscht sein, dann zählt sie als «Sonstiges».
+  const kategorie = (wert) => KATEGORIEN.includes(wert) || (text(wert) && wert.startsWith(EIGENE));
+  const ausgabekategorie = (wert) => kategorie(wert) && istAusgabekategorie(wert);
+  const liste =(saetze, pruefung) => Array.isArray(saetze) && saetze.every((s) => (
     s && text(s.id) && text(s.geaendert) && istZeitpunkt(s.geaendert)
     && [s.statt, s.auszug].every((wert) => wert === undefined || text(wert))
     && (s.freigegeben === undefined || typeof s.freigegeben === 'boolean')
@@ -268,7 +298,7 @@ export function pruefeDaten(daten) {
     && (einstellungen.letzteSicherung === null || datum(einstellungen.letzteSicherung))
     && liste(daten.rechnungen, (r) => (
       name(r.empfaenger) && zahlung(r.betrag) && datum(r.faellig) && datum(r.start)
-      && AUSGABEKATEGORIEN.includes(r.kategorie) && text(r.notiz)
+      && ausgabekategorie(r.kategorie) && text(r.notiz)
       && Object.hasOwn(WIEDERHOLUNGEN, r.wiederholung)
       && Number.isInteger(r.nummer) && r.nummer >= 0
       && r.uebersprungen === undefined && Array.isArray(r.geloeschteNummern)
@@ -278,25 +308,40 @@ export function pruefeDaten(daten) {
       && (r.unberuehrt === undefined || typeof r.unberuehrt === 'boolean')
       && (r.bezahltAm === null || datum(r.bezahltAm))
       && verweis(r.buchungId) && verweis(r.folgeId) && typeof r.bearbeitet === 'boolean'
+      && [r.iban, r.referenz].every((wert) => (
+        wert === undefined || (name(wert) && wert.length <= KONTOANGABE_HOECHSTENS)
+      ))
     ))
     && liste(daten.buchungen, (b) => (
       ['einnahme', 'ausgabe'].includes(b.art) && name(b.haendler) && zahlung(b.betrag)
-      && datum(b.datum) && KATEGORIEN.includes(b.kategorie) && text(b.notiz)
-      && verweis(b.rechnungId)
+      && datum(b.datum) && kategorie(b.kategorie) && text(b.notiz)
+      && verweis(b.rechnungId) && (b.person === undefined || typeof b.person === 'boolean')
     ))
     && liste(daten.budgets, (b) => (
-      text(b.monat) && istMonat(b.monat) && AUSGABEKATEGORIEN.includes(b.kategorie)
+      text(b.monat) && istMonat(b.monat) && ausgabekategorie(b.kategorie)
       && betrag(b.betrag)
     ))
     && liste(daten.zuordnungen, (z) => (
-      ['einnahme', 'ausgabe'].includes(z.art) && name(z.haendler) && KATEGORIEN.includes(z.kategorie)
+      ['einnahme', 'ausgabe'].includes(z.art) && name(z.haendler) && kategorie(z.kategorie)
     ))
+    && liste(daten.kategorien, (k) => name(k.name) && k.name.length <= KATEGORIENAME_HOECHSTENS)
+    && daten.kategorien.every((k) => kategorie(k.id) && !FESTE_KATEGORIEN.includes(k.id))
+    && liste(daten.bestaetigungen, (b) => name(b.haendler) && (b.art === 'reihe' || (
+      b.art === 'abo' && ['stimmt', 'nicht', 'beendet'].includes(b.zustand)
+      && Object.hasOwn(ABSTAND_MONATE, b.wiederholung) && zahlung(b.betrag) && datum(b.datum)
+      && (b.weiterAb === null || datum(b.weiterAb))
+    )))
+    && liste(daten.vorgaben, (v) => v.id === VORLAUF && istVorlaufzeit(v.tage))
+    && liste(daten.mails, (m) => /^[0-9a-f]{64}$/.test(m.id) && MAILZUSTAENDE.includes(m.zustand))
     && liste(daten.auszuege, (a) => (
       datum(a.von) && datum(a.bis) && Number.isInteger(a.anzahl) && a.anzahl >= 0
       && [a.rechnungen, a.wieder].every((ids) => Array.isArray(ids) && ids.every(text))
       && Array.isArray(a.gelernt) && a.gelernt.every((g) => (
-        g && text(g.id) && (g.vorher === null || KATEGORIEN.includes(g.vorher))
+        g && text(g.id) && (g.vorher === null || kategorie(g.vorher))
       ))
+      && (a.umgeordnet === undefined || (Array.isArray(a.umgeordnet)
+        && a.umgeordnet.every((u) => u && text(u.id) && kategorie(u.vorher))))
+      && (a.bestaetigt === undefined || (Array.isArray(a.bestaetigt) && a.bestaetigt.every(text)))
     ));
   if (!gut) throw new EingabeFehler('Der Inhalt ist kein gültiger Datenbestand von Zahlzeit.');
   if (!verknuepfungenStimmen(daten)) {
@@ -364,15 +409,105 @@ function leseAuswahl(wert, erlaubt, meldung) {
   return wert;
 }
 
+// ---------- Kategorien ----------
+
+// Liest die Kategorien des Bestands. «gueltig(id)» ergibt die Kennung, unter der ein Eintrag zählt:
+// Zusammengelegte zeigen mit «statt» auf die behaltene, gelöschte zählen als «Sonstiges».
+// «alle» und «ausgaben» sind die wählbaren Kennungen in der Reihenfolge der Anzeige.
+export function kategorienVon({ kategorien }) {
+  const saetze = new Map(kategorien.map((k) => [k.id, k]));
+  const gueltige = new Map();
+  const folge = (id) => {
+    let stelle = id;
+    for (let schritt = 0; schritt <= saetze.size; schritt += 1) {
+      const satz = saetze.get(stelle);
+      if (!satz) return KATEGORIEN.includes(stelle) ? stelle : OHNE_ZUORDNUNG;
+      if (!satz.geloescht) return stelle;
+      if (!satz.statt) return OHNE_ZUORDNUNG;
+      stelle = satz.statt;
+    }
+    return OHNE_ZUORDNUNG;
+  };
+  const gueltig = (id) => {
+    if (!gueltige.has(id)) gueltige.set(id, folge(id));
+    return gueltige.get(id);
+  };
+  const name = (id) => saetze.get(gueltig(id))?.name ?? gueltig(id);
+  const eigene = aktive(kategorien).filter((k) => !KATEGORIEN.includes(k.id))
+    .sort((a, b) => a.name.localeCompare(b.name)).map((k) => k.id);
+  const alle = [
+    ...KATEGORIEN.filter((k) => !FESTE_KATEGORIEN.includes(k)), ...eigene, ...FESTE_KATEGORIEN,
+  ].filter((id) => gueltig(id) === id);
+  return { gueltig, name, alle, ausgaben: alle.filter(istAusgabekategorie) };
+}
+
+// So werden Namen verglichen: ohne Gross und Klein.
+export const vergleichsname = (name) => name.normalize('NFC').trim().toLowerCase();
+
+// Ohne «id» entsteht eine neue Kategorie, sonst ändert sich nur der Name. Ergibt die Kennung.
+// Sie entsteht aus dem Namen: Legen zwei Geräte dieselbe an, ist es dieselbe Kategorie.
+export function speichereKategorie(daten, text, id, werk) {
+  const kat = kategorienVon(daten);
+  const name = lesePflichttext(text, 'Bitte einen Namen für die Kategorie eingeben.').replace(/\s+/g, ' ');
+  if (name.length > KATEGORIENAME_HOECHSTENS) {
+    throw new EingabeFehler(`Der Name darf höchstens ${KATEGORIENAME_HOECHSTENS} Zeichen haben.`);
+  }
+  if (id && (FESTE_KATEGORIEN.includes(id) || !kat.alle.includes(id))) {
+    throw new EingabeFehler('Diese Kategorie lässt sich nicht umbenennen.');
+  }
+  const gleiche = kat.alle.find((k) => k !== id && vergleichsname(kat.name(k)) === vergleichsname(name));
+  if (gleiche) throw new EingabeFehler(`Die Kategorie «${kat.name(gleiche)}» gibt es schon.`);
+  if (id) return hinzufuegen(daten.kategorien, { name }, werk, id).id;
+  // Eine zusammengelegte Kennung bleibt vergeben, sonst trennten sich ihre Buchungen wieder.
+  const belegt = (wunsch) => daten.kategorien.some((k) => k.id === wunsch && (!k.geloescht || k.statt));
+  const wunsch = EIGENE + vergleichsname(name);
+  let kennung = wunsch;
+  for (let nummer = 2; belegt(kennung); nummer += 1) kennung = `${wunsch}/${nummer}`;
+  return hinzufuegen(daten.kategorien, { name }, werk, kennung).id;
+}
+
+function eintraegeIn(daten, id) {
+  const { gueltig } = kategorienVon(daten);
+  const darin = (art) => aktive(daten[art]).filter((s) => gueltig(s.kategorie) === id);
+  return {
+    buchungen: darin('buchungen'), rechnungen: darin('rechnungen'),
+    zuordnungen: darin('zuordnungen'), budgets: darin('budgets'),
+  };
+}
+
+// Angaben für die Rückfrage vor dem Löschen.
+export function zaehleKategorie(daten, id) {
+  return Object.fromEntries(Object.entries(eintraegeIn(daten, id)).map(([art, saetze]) => [art, saetze.length]));
+}
+
+// Buchungen, Rechnungen und gelernte Regeln wechseln zu «ziel», Budgets der Kategorie fallen weg.
+export function loescheKategorie(daten, id, ziel, werk) {
+  const { alle, ausgaben } = kategorienVon(daten);
+  if (FESTE_KATEGORIEN.includes(id) || !alle.includes(id)) {
+    throw new EingabeFehler('Diese Kategorie lässt sich nicht löschen.');
+  }
+  leseAuswahl(ziel, ausgaben.filter((k) => k !== id), 'Bitte eine Zielkategorie wählen.');
+  const { budgets, ...uebrige } = eintraegeIn(daten, id);
+  for (const satz of Object.values(uebrige).flat()) {
+    Object.assign(satz, { kategorie: ziel, geaendert: zeitNach(satz.geaendert, werk.zeit) });
+  }
+  for (const budget of budgets) entfernen(daten.budgets, budget.id, werk);
+  kennzeichne(daten.kategorien, id, {}, werk);
+}
+
 // ---------- Rechnungen ----------
 
-// «eingabe» enthält die Texte aus dem Formular. Ohne «id» entsteht eine neue Rechnung.
+// Höchstens so viele Zeichen haben die IBAN und die Referenz einer Rechnung.
+export const KONTOANGABE_HOECHSTENS = 34;
+
+// «eingabe» enthält die Texte aus dem Formular. Ohne «id» entsteht eine neue Rechnung. Nur eine
+// eingelesene hat «iban» und «referenz», beim Bearbeiten bleiben sie, wie sie sind.
 export function speichereRechnung(daten, eingabe, id, werk) {
   const felder = {
     empfaenger: lesePflichttext(eingabe.empfaenger, 'Bitte einen Empfänger eingeben.'),
     betrag: leseBetrag(eingabe.betrag),
     faellig: leseDatum(eingabe.faellig, 'Bitte eine gültige Fälligkeit eingeben.'),
-    kategorie: leseAuswahl(eingabe.kategorie, AUSGABEKATEGORIEN, 'Bitte eine Kategorie wählen.'),
+    kategorie: leseAuswahl(eingabe.kategorie, kategorienVon(daten).ausgaben, 'Bitte eine Kategorie wählen.'),
     notiz: eingabe.notiz.trim(),
     wiederholung: leseAuswahl(
       eingabe.wiederholung, Object.keys(WIEDERHOLUNGEN), 'Bitte eine Wiederholung wählen.',
@@ -382,6 +517,8 @@ export function speichereRechnung(daten, eingabe, id, werk) {
     return hinzufuegen(daten.rechnungen, {
       ...felder, start: felder.faellig, nummer: 0, geloeschteNummern: [],
       bezahltAm: null, buchungId: null, folgeId: null, bearbeitet: false,
+      ...(eingabe.iban && { iban: eingabe.iban }),
+      ...(eingabe.referenz && { referenz: eingabe.referenz }),
     }, werk);
   }
 
@@ -477,6 +614,8 @@ export function bezahleRechnung(daten, id, datum, werk) {
         bezahltAm: null, buchungId: null, folgeId: null, bearbeitet: false,
         // Erstmals entstanden und von niemandem angefasst. Zählt beim Zusammenführen.
         unberuehrt: !daten.rechnungen.some((r) => r.id === folgeId),
+        // Die Referenz gilt nur für eine Rechnung, das Konto bleibt meistens gleich.
+        ...(rechnung.iban && { iban: rechnung.iban }),
       }, werk, folgeId).id;
     }
   }
@@ -554,6 +693,31 @@ export function baldFaellige(daten, heute) {
   return unbezahlte(daten).filter((r) => istBaldFaellig(r, heute));
 }
 
+function istVorlaufzeit(tage) {
+  return Number.isInteger(tage) && tage >= 0 && tage <= VORLAUF_HOECHSTENS;
+}
+
+// So viele Tage vor der Fälligkeit wird erinnert.
+export function vorlaufzeit(daten) {
+  return aktive(daten.vorgaben).find((v) => v.id === VORLAUF)?.tage ?? VORLAUF_ZU_BEGINN;
+}
+
+export function setzeVorlaufzeit(daten, tage, werk) {
+  if (!istVorlaufzeit(tage)) throw new EingabeFehler('Bitte eine Vorlaufzeit wählen.');
+  hinzufuegen(daten.vorgaben, { tage }, werk, VORLAUF);
+}
+
+// «kennung» ist die Prüfsumme der Mail-Kennung, nie Absender oder Betreff.
+export function merkeMail(daten, kennung, zustand, werk) {
+  hinzufuegen(daten.mails, { zustand }, werk, kennung);
+}
+
+// Was überfällig ist oder innerhalb der Vorlaufzeit fällig wird.
+export function erinnerungen(daten, heute) {
+  const bis = plusTage(heute, vorlaufzeit(daten));
+  return unbezahlte(daten).filter((r) => r.faellig <= bis);
+}
+
 // Beim laufenden Monat kommen unbezahlte aus früheren Monaten dazu.
 export function offeneRechnungen(daten, monat, heute) {
   const laufend = monat === monatVon(heute);
@@ -592,11 +756,13 @@ export function vorschau(daten, monat, heute) {
   return liste.sort(nachFaelligkeit);
 }
 
-// Liste für die Übersicht. Im laufenden Monat reicht sie mindestens sieben Tage voraus.
+// Liste für die Übersicht. Im laufenden Monat reicht sie mindestens sieben Tage voraus, bei einer
+// längeren Vorlaufzeit bis zu deren Ende.
 export function verpflichtungen(daten, monat, heute) {
   const offene = offeneRechnungen(daten, monat, heute);
   const weitere = monat === monatVon(heute)
-    ? baldFaellige(daten, heute).filter((r) => !offene.includes(r)) : [];
+    ? [...new Set([...baldFaellige(daten, heute), ...erinnerungen(daten, heute)])]
+      .filter((r) => !offene.includes(r)) : [];
   return [...offene, ...weitere, ...vorschau(daten, monat, heute)].sort(nachFaelligkeit);
 }
 
@@ -608,7 +774,7 @@ export function speichereBuchung(daten, eingabe, id, werk) {
     haendler: lesePflichttext(eingabe.haendler, 'Bitte einen Händler oder eine Person eingeben.'),
     betrag: leseBetrag(eingabe.betrag),
     datum: leseDatum(eingabe.datum, 'Bitte ein gültiges Datum eingeben.'),
-    kategorie: leseAuswahl(eingabe.kategorie, KATEGORIEN, 'Bitte eine Kategorie wählen.'),
+    kategorie: leseAuswahl(eingabe.kategorie, kategorienVon(daten).alle, 'Bitte eine Kategorie wählen.'),
     notiz: eingabe.notiz.trim(),
   };
   if (!id) return hinzufuegen(daten.buchungen, { ...felder, rechnungId: null }, werk);
@@ -639,8 +805,9 @@ export function buchungenImMonat(daten, monat) {
 
 export function sucheBuchungen(daten, suchtext) {
   const gesucht = suchtext.trim().toLowerCase().replaceAll('\'', '’');
+  const kat = kategorienVon(daten);
   return aktive(daten.buchungen).filter((b) => [
-    b.haendler.replaceAll('\'', '’'), b.kategorie, b.notiz.replaceAll('\'', '’'),
+    b.haendler.replaceAll('\'', '’'), kat.name(b.kategorie), b.notiz.replaceAll('\'', '’'),
     formatDatum(b.datum), formatBetrag(b.betrag), betragFuerEingabe(b.betrag),
   ].some((text) => text.toLowerCase().includes(gesucht))).sort(neusteZuerst);
 }
@@ -655,9 +822,11 @@ function zaehlende(daten, monat, art) {
 export function auswertung(daten, monat, nach) {
   const ausgaben = zaehlende(daten, monat, 'ausgabe');
   const gruppen = new Map();
+  const kat = kategorienVon(daten);
   for (const buchung of ausgaben) {
-    const schluessel = buchung[nach].toLowerCase();
-    if (!gruppen.has(schluessel)) gruppen.set(schluessel, { name: buchung[nach], buchungen: [] });
+    const name = nach === 'kategorie' ? kat.name(buchung.kategorie) : buchung[nach];
+    const schluessel = name.toLowerCase();
+    if (!gruppen.has(schluessel)) gruppen.set(schluessel, { name, buchungen: [] });
     gruppen.get(schluessel).buchungen.push(buchung);
   }
   const gesamt = summe(ausgaben);
@@ -674,11 +843,13 @@ export function auswertung(daten, monat, nach) {
 
 export function budgetStand(daten, monat) {
   const ausgaben = zaehlende(daten, monat, 'ausgabe');
+  const { gueltig, alle } = kategorienVon(daten);
   const zeilen = aktive(daten.budgets)
     .filter((b) => b.monat === monat)
-    .sort((a, b) => KATEGORIEN.indexOf(a.kategorie) - KATEGORIEN.indexOf(b.kategorie))
+    .map((b) => ({ ...b, kategorie: gueltig(b.kategorie) }))
+    .sort((a, b) => alle.indexOf(a.kategorie) - alle.indexOf(b.kategorie))
     .map((b) => {
-      const verbraucht = summe(ausgaben.filter((a) => a.kategorie === b.kategorie));
+      const verbraucht = summe(ausgaben.filter((a) => gueltig(a.kategorie) === b.kategorie));
       const verfuegbar = b.betrag - verbraucht;
       return {
         id: b.id, kategorie: b.kategorie, grenze: b.betrag, verbraucht, verfuegbar,
@@ -697,12 +868,13 @@ export function speichereBudget(daten, eingabe, id, werk) {
     return Object.assign(budget, { betrag, geaendert: zeitNach(budget.geaendert, werk.zeit) });
   }
   const { monat } = eingabe;
-  const kategorie = leseAuswahl(eingabe.kategorie, AUSGABEKATEGORIEN, 'Bitte eine Kategorie wählen.');
+  const kat = kategorienVon(daten);
+  const kategorie = leseAuswahl(eingabe.kategorie, kat.ausgaben, 'Bitte eine Kategorie wählen.');
   const vorhanden = aktive(daten.budgets)
-    .find((b) => b.monat === monat && b.kategorie === kategorie);
+    .find((b) => b.monat === monat && kat.gueltig(b.kategorie) === kategorie);
   if (vorhanden) {
     throw new EingabeFehler(
-      `Für ${kategorie} gibt es in diesem Monat schon ein Budget über ${formatBetrag(vorhanden.betrag)}. `
+      `Für ${kat.name(kategorie)} gibt es in diesem Monat schon ein Budget über ${formatBetrag(vorhanden.betrag)}. `
       + 'Bitte abbrechen und dort «Ändern» wählen.',
     );
   }

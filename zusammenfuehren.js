@@ -1,12 +1,12 @@
-// Zahlzeit-Fassung 5
+// Zahlzeit-Fassung 8
 // Führt zwei Datenbestände zusammen, ohne Netz, Uhr und Seite.
 //
 // Je Eintrag gilt die neuere Änderung. Das Ergebnis ist jedem Ausgangsbestand überlegen:
 // Nochmaliges Zusammenführen ändert darum nichts mehr, und die Reihenfolge ist egal.
 
 import {
-  ANFANG, AUS_AUSZUG, LISTEN, formatBetrag, formatDatum, formatMonat, gleicherRhythmus, leereDaten,
-  reihenKennung, zeitNach,
+  ANFANG, AUS_AUSZUG, KATEGORIEN, LISTEN, OHNE_ZUORDNUNG, formatBetrag, formatDatum, formatMonat,
+  gleicherRhythmus, kategorienVon, leereDaten, reihenKennung, vergleichsname, zeitNach,
 } from './rechnen.js';
 
 const ordne = (a, b) => (a < b ? -1 : Number(a > b));
@@ -239,14 +239,35 @@ function verbindeZahlungen(seiten, rechnungen, buchungen, hinweise) {
   }
 }
 
-function verbindeBudgets(seiten, hinweise) {
+// Tragen zwei Kategorien danach denselben Namen, bleibt eine: zuerst die mitgelieferte. Die andere
+// zeigt mit «statt» auf sie, so zählen ihre Einträge weiter.
+function verbindeKategorien(seiten) {
+  const kategorien = neuere(seiten[0].kategorien, seiten[1].kategorien);
+  const eigene = [...kategorien.keys()].filter((id) => !KATEGORIEN.includes(id)).sort(ordne);
+  const behaltene = new Map();
+  for (const id of [...KATEGORIEN, ...eigene]) {
+    const satz = kategorien.get(id);
+    if (satz?.geloescht) continue;
+    const name = vergleichsname(satz?.name ?? id);
+    if (behaltene.has(name)) kategorien.set(id, { ...geloescht(satz ?? { id, geaendert: ANFANG }), statt: behaltene.get(name) });
+    else behaltene.set(name, id);
+  }
+  return kategorien;
+}
+
+function verbindeBudgets(seiten, kategorien, hinweise) {
+  const { gueltig, name } = kategorienVon({ kategorien: [...kategorien.values()] });
   const budgets = neuere(seiten[0].budgets, seiten[1].budgets);
   const gueltige = new Map();
   for (const budget of [...budgets.values()].filter((b) => !b.geloescht).sort(vergleiche).reverse()) {
-    const schluessel = `${budget.monat} ${budget.kategorie}`;
-    if (gueltige.has(schluessel)) {
+    const kategorie = gueltig(budget.kategorie);
+    const schluessel = `${budget.monat} ${kategorie}`;
+    if (kategorie === OHNE_ZUORDNUNG && budget.kategorie !== OHNE_ZUORDNUNG) {
+      // Die Kategorie ist gelöscht, ihr Budget fällt weg.
       budgets.set(budget.id, geloescht(budget));
-      hinweise.add(bezeichnung('budgets', gueltige.get(schluessel)));
+    } else if (gueltige.has(schluessel)) {
+      budgets.set(budget.id, geloescht(budget));
+      hinweise.add(bezeichnung('budgets', gueltige.get(schluessel), name));
     } else {
       gueltige.set(schluessel, budget);
     }
@@ -256,20 +277,25 @@ function verbindeBudgets(seiten, hinweise) {
 
 // ---------- Hinweise ----------
 
-function bezeichnung(art, satz) {
+// «name» ergibt den Namen einer Kategorie, nur Budgets brauchen ihn.
+function bezeichnung(art, satz, name) {
   if (art === 'rechnungen') return `Rechnung ${satz.empfaenger}, fällig ${formatDatum(satz.faellig)}`;
   if (art === 'buchungen') {
     return `Buchung ${satz.haendler} vom ${formatDatum(satz.datum)}, ${formatBetrag(satz.betrag)}`;
   }
   if (art === 'zuordnungen') return `Kategorie für ${satz.haendler}`;
-  return `Budget ${satz.kategorie} ${formatMonat(satz.monat)}`;
+  if (art === 'kategorien') return `Kategorie ${satz.name}`;
+  if (art === 'bestaetigungen') return `Kommt immer wieder bei ${satz.haendler}`;
+  if (art === 'vorgaben') return 'Vorlaufzeit für Erinnerungen';
+  return `Budget ${name(satz.kategorie)} ${formatMonat(satz.monat)}`;
 }
 
 // Einträge, die seit dem letzten gemeinsamen Stand auf beiden Seiten verschieden geändert sind.
 // Ohne gemeinsamen Stand gilt jeder Unterschied als solcher.
-function sammleKonflikte(seiten, basis, hinweise) {
+function sammleKonflikte(seiten, basis, kategorien, hinweise) {
+  const { name } = kategorienVon({ kategorien: [...kategorien.values()] });
   const zahlungen = new Set();
-  for (const art of ['rechnungen', 'buchungen', 'budgets', 'zuordnungen']) {
+  for (const art of LISTEN.filter((l) => !['auszuege', 'mails'].includes(l))) {
     const frueher = nachId(basis?.[art] ?? []);
     for (const [id, a] of seiten[0][art]) {
       const b = seiten[1][art].get(id);
@@ -278,7 +304,7 @@ function sammleKonflikte(seiten, basis, hinweise) {
       const alt = frueher.get(id);
       if (alt && [a, b].some((s) => inhalt(s) === inhalt(alt))) continue;
       const vorhandene = [a, b].filter((s) => !s.geloescht).sort(vergleiche).at(-1);
-      (id.startsWith(AUS_AUSZUG) ? zahlungen : hinweise).add(bezeichnung(art, vorhandene));
+      (id.startsWith(AUS_AUSZUG) ? zahlungen : hinweise).add(bezeichnung(art, vorhandene, name));
     }
   }
   if (zahlungen.size > 3) hinweise.add(`${zahlungen.size} Buchungen aus dem Kontoauszug`);
@@ -299,14 +325,16 @@ export function fuehreZusammen(a, b, basis = null, bekannte = null) {
   // Eine Sicherung, die für alle gilt, hat bei Widersprüchen Vorrang.
   const vorrang = ersetzt === 0 ? null : seiten[ersetzt > 0 ? 0 : 1];
   const hinweise = new Set();
-  sammleKonflikte(seiten, basis, hinweise);
+  const kategorien = verbindeKategorien(seiten);
+  sammleKonflikte(seiten, basis, kategorien, hinweise);
   const rechnungen = verbindeRechnungen(seiten, vorrang, hinweise);
   const buchungen = verbindeBuchungen(seiten, rechnungen);
   verbindeZahlungen(seiten, rechnungen, buchungen, hinweise);
-  const budgets = verbindeBudgets(seiten, hinweise);
-  // Beide haben je Händler oder Auszug dieselbe Kennung, darum genügt die neuere Änderung.
-  const [zuordnungen, auszuege] = ['zuordnungen', 'auszuege']
-    .map((art) => neuere(seiten[0][art], seiten[1][art]));
+  const budgets = verbindeBudgets(seiten, kategorien, hinweise);
+  // Sie haben auf beiden Geräten dieselbe Kennung, darum genügt die neuere Änderung.
+  const [zuordnungen, auszuege, bestaetigungen, vorgaben, mails] = [
+    'zuordnungen', 'auszuege', 'bestaetigungen', 'vorgaben', 'mails',
+  ].map((art) => neuere(seiten[0][art], seiten[1][art]));
   const daten = gemeinsam({
     ersetztAm: (ersetzt > 0 ? a : b).ersetztAm,
     rechnungen: [...rechnungen.values()],
@@ -314,6 +342,10 @@ export function fuehreZusammen(a, b, basis = null, bekannte = null) {
     budgets: [...budgets.values()],
     zuordnungen: [...zuordnungen.values()],
     auszuege: [...auszuege.values()],
+    kategorien: [...kategorien.values()],
+    bestaetigungen: [...bestaetigungen.values()],
+    vorgaben: [...vorgaben.values()],
+    mails: [...mails.values()],
   });
   return { daten, konflikte: [...hinweise].sort(ordne) };
 }

@@ -1,13 +1,15 @@
-// Zahlzeit-Fassung 5
+// Zahlzeit-Fassung 8
 // Rechnet die Punkte unter «Fertig, wenn» im Browser nach, mit erfundenen Daten.
 // Gespeichert wird nur in einer eigenen Testdatenbank, die danach gelöscht wird.
 
 import {
   EingabeFehler, aktive, auswertung, bezahleRechnung, budgetStand, faelligkeit, folgeZustand,
-  formatBetrag, formatMonat, leereDaten, leseBetrag, loescheBuchung, loescheRechnung,
-  monatVon, monatsStand, nimmZahlungZurueck, plusMonate, plusTage, pruefeDaten, speichereBuchung,
-  speichereBudget, speichereRechnung, uebernehmeVormonat, vorschau,
+  formatBetrag, formatMonat, hinzufuegen, leereDaten, leseBetrag, loescheBuchung, loescheKategorie, loescheRechnung,
+  merkeMail, monatVon, monatsStand, nimmZahlungZurueck, plusMonate, plusTage, pruefeDaten, speichereBuchung,
+  speichereBudget, speichereKategorie, speichereRechnung, setzeVorlaufzeit, uebernehmeVormonat, vorlaufzeit,
+  vorschau,
 } from './rechnen.js';
+import { deuteFund, leseQrText, terminTag, warnungenZu } from './qrrechnung.js';
 import {
   DURCHGAENGE, TresorFehler, entschluessle, leseSicherung, neuerTresor, oeffne, schreibeSicherung,
   verschluessle,
@@ -23,11 +25,17 @@ import {
   uebernehmeAuszug,
 } from './auszug.js';
 import {
-  findeRegelmaessige, nichtZugeordnete, ordneUm, pruefeUmordnen, vergleiche, verlauf,
+  bestaetige, erwarteteZahlungen, findeRegelmaessige, nichtZugeordnete, ordneUm, ordneZu, pruefeUmordnen,
+  statistik, uebernehmeVorschlaege, vergleiche, verlauf,
 } from './assistent.js';
 import {
   gitSha,gleicheAb, leseZugang, neuesGithub, oeffneOnline, waehleStand,
 } from './abgleich.js';
+import { KiFehler, ZU_LANGE, frageKi, stelleFrageZusammen, ungefaehreKosten } from './ki.js';
+import {
+  ANMELDEFRIST_MS, KANAL, anmeldeAdresse, ladeAnhang, leseClientId, leseRueckkehr, mailKennung, neuerState,
+  sucheMails,
+} from './gmail.js';
 
 const ZEIT = '2026-12-30T08:00:00.000Z';
 const HEUTE = '2026-12-30';
@@ -105,6 +113,34 @@ function pruefeUeberschuss() {
   buchung(daten, 'einnahme', 'Umbuchungen', '1000');
   gleich('Umbuchungen von 1’000 ändern nichts', betraege(daten),
     'CHF 6’500.00 | CHF 2’500.00 | CHF 1’000.00 | CHF 3’000.00');
+}
+
+async function pruefeKategorien() {
+  const daten = leereDaten(ZEIT);
+  for (let i = 0; i < 5; i += 1) buchung(daten, 'ausgabe', 'Wohnen', '1500');
+  const vorher = JSON.stringify(daten.buchungen);
+  const anderes = structuredClone(daten);
+  speichereKategorie(daten, 'Miete', 'Wohnen', werk);
+  const zeilen = (d) => auswertung(d, '2026-12', 'kategorie').gruppen.map((z) => [z.name, z.betrag]);
+  gleich('Wohnen in Miete umbenannt, Buchungen unverändert',
+    [zeilen(daten), JSON.stringify(daten.buchungen) === vorher], [[['Miete', 750000]], true]);
+  gleich('Neuer Name gilt nach dem Abgleich auf dem anderen Gerät',
+    [[daten, anderes], [anderes, daten]].map(([a, b]) => zeilen(fuehreZusammen(a, b).daten)),
+    [[['Miete', 750000]], [['Miete', 750000]]]);
+
+  const hobby = speichereKategorie(daten, 'Hobby', null, werk);
+  await abgelehnt('Gleicher Name in Kleinbuchstaben', () => speichereKategorie(daten, 'hobby', null, werk), EingabeFehler);
+  const geraetB = structuredClone(daten);
+  buchung(geraetB, 'ausgabe', hobby, '15');
+  buchung(daten, 'ausgabe', hobby, '30');
+  buchung(daten, 'ausgabe', hobby, '20');
+  speichereBudget(daten, { monat: '2026-12', kategorie: hobby, betrag: '100' }, null, werk);
+  loescheKategorie(daten, hobby, 'Freizeit', werk);
+  gleich('Hobby gelöscht: Freizeit 50.00, kein Budget',
+    [zeilen(daten), aktive(daten.budgets).length], [[['Miete', 750000], ['Freizeit', 5000]], 0]);
+  gleich('Buchung auf gelöschte Kategorie zählt nach dem Abgleich in Sonstiges',
+    [[daten, geraetB], [geraetB, daten]].map(([a, b]) => zeilen(pruefeDaten(fuehreZusammen(a, b).daten)).at(-1)),
+    [['Sonstiges', 1500], ['Sonstiges', 1500]]);
 }
 
 async function pruefeBudget() {
@@ -613,7 +649,7 @@ async function pruefeMaengel() {
   alte.uebersprungen = 1;
   const tresor = await neuerTresor(PASSWORT);
   const geoeffnet = pruefeDaten(await leseSicherung(await schreibeSicherung(tresor, alt), PASSWORT));
-  gleich('Bestand der Version 1 öffnet sich', [geoeffnet.version, offeneDaten(geoeffnet)], [3, ['2027-01-31']]);
+  gleich('Bestand der Version 1 öffnet sich', [geoeffnet.version, offeneDaten(geoeffnet)], [5,['2027-01-31']]);
   bezahleRechnung(geoeffnet, alte.id, '2027-01-31', werk);
   gleich('Bestand der Version 1: der gelöschte Februar kommt nicht zurück',
     offeneDaten(geoeffnet), ['2027-03-31']);
@@ -626,9 +662,11 @@ async function pruefeMaengel() {
   await speicher.loesche();
   try {
     const paket = await verschluessle(tresor, daten);
-    await speicher.schreibe(paket, null, { zugang: await verschluessle(tresor, { schluessel: SCHLUESSEL }) });
+    const geheim = await verschluessle(tresor, { schluessel: SCHLUESSEL });
+    await speicher.schreibe(paket, null, { zugang: geheim, ki: geheim });
     const ersetzt = await ersetzeDurchSicherung(speicher, sicherung, 'zweites Passwort 1', paket.iv);
     gleich('Ersetzen auf dem Sperrbildschirm entfernt den Zugangsschlüssel', await speicher.lies('zugang'), null);
+    gleich('Es entfernt auch den Schlüssel für die KI', await speicher.lies('ki'), null);
     await abgelehnt('Ersetzten Bestand mit falschem Passwort zurückholen',
       () => holeErsetzten(speicher, 'falsches Passwort 1', ersetzt.iv), TresorFehler);
     const zurueck = await holeErsetzten(speicher, PASSWORT, ersetzt.iv);
@@ -1031,7 +1069,7 @@ async function warteBis(was, bedingung) {
 }
 
 // Bedient die echte App wie ein Benutzer, mit Testdatenbank und nachgestelltem GitHub.
-async function mitApp(github, { daten, zugang, basis }, arbeit) {
+async function mitApp(github, { daten, zugang, basis, uhr }, arbeit) {
   const speicher = neuerSpeicher('zahlzeit-pruefung');
   await speicher.loesche();
   const tresor = await neuerTresor(PASSWORT);
@@ -1079,7 +1117,7 @@ async function mitApp(github, { daten, zugang, basis }, arbeit) {
     await warteBis('Entsperren', app.text);
     app.klicke('Mehr');
   };
-  app.sperre = richtePruefungEin(speicher, github.netz);
+  app.sperre = richtePruefungEin(speicher, github.netz, uhr);
   try {
     await app.entsperre();
     await arbeit(app);
@@ -1314,7 +1352,8 @@ function pruefeAuszugUebernehmen() {
   gleich('Auszug: Händlernamen', aktive(daten.buchungen).map((b) => b.haendler).sort(),
     ['Beispiel, Anna', 'Muster AG', 'Muster Immobilien', 'Muster Verein', 'Muster Versicherung, Zürich', 'Testladen Basel']);
   gleich('Auszug: Salär ist Einkommen, TWINT bitte prüfen', ['zkb/L0004', 'zkb/L0003'].map((id) => satz(daten, id).kategorie)
-    .concat(erster.gruppen.filter((g) => !g.pruefen).map((g) => g.name)), ['Einkommen', 'Sonstiges', 'Muster AG']);
+    .concat(erster.gruppen.filter((g) => !g.pruefen).map((g) => g.name)),
+  ['Einkommen', 'Sonstiges', 'Muster AG', 'Muster Immobilien', 'Muster Versicherung, Zürich']);
   const nochmals = liesEin(daten, BEISPIEL, '10:05');
   gleich('Dieselbe Datei nochmals: 0 neue, 6 vorhandene, Zahlen gleich',
     [nochmals.neue, nochmals.vorhandene, januar(daten)], [0, 6, NUR_AUSZUG]);
@@ -1397,7 +1436,9 @@ function pruefeAuszugErkennen() {
   for (const [kategorie, ...texte] of [
     ['Essen gehen', 'Restaurant Muster', 'Muster PIZZERIA', 'Café Muster', 'Cafe Muster', 'Muster Bar 0770',
       'Muster Take Away', 'Muster Take-Away'],
-    ['Mobilität', 'Parking Muster', 'Parkhaus Muster', 'Muster Tankstelle'],
+    ['Mobilität', 'Parking Muster', 'Parkhaus Muster'],
+    ['Tanken', 'Muster Tankstelle'],
+    ['Spenden', 'Stiftung Muster'],
     ['Lebensmittel', 'Bäckerei Muster', 'Baeckerei Muster', 'Kiosk Muster', 'Coop Restaurant'],
     ['Gesundheit', 'Muster Apotheke', 'Drogerie Muster', 'Coiffeur Muster'],
     ['Freizeit', 'Hotel Muster', 'Kino Muster', 'Muster Fitness'],
@@ -1478,8 +1519,7 @@ function pruefeAuszugAbgleich() {
   const alt = leereDaten(ZEIT);
   buchung(alt, 'ausgabe', 'Freizeit', '20', '2027-01-10');
   Object.assign(alt, { version: 2 });
-  delete alt.zuordnungen;
-  delete alt.auszuege;
+  for (const liste of ['zuordnungen', 'auszuege', 'kategorien', 'bestaetigungen', 'vorgaben', 'mails']) delete alt[liste];
   const eins = { ...structuredClone(alt), version: 1 };
   delete eins.ersetztAm;
   for (const bestand of [alt, eins]) {
@@ -1487,7 +1527,7 @@ function pruefeAuszugAbgleich() {
     liesEin(a, BEISPIEL);
     const { daten } = waehleStand(b, a, basis, 'erstmals', ZEIT);
     gleich(`Bestand der Version ${bestand.version} öffnen und abgleichen`,
-      [daten.version, aktive(daten.buchungen).length], [3, 7]);
+      [daten.version, aktive(daten.buchungen).length], [5, 7]);
   }
 }
 
@@ -1527,7 +1567,7 @@ function pruefeAuszugZuruecknehmen() {
 async function pruefeAppMitAuszug() {
   // Ein Gerät, das bisher mit der Fassung 2 lief, samt gemerktem Stand.
   const alt = () => {
-    const { zuordnungen, auszuege, ...rest } = leereDaten(ZEIT);
+    const { zuordnungen, auszuege, kategorien, bestaetigungen, vorgaben, mails, ...rest } = leereDaten(ZEIT);
     return { ...rest, version: 2 };
   };
   const boese = '<img src=x onerror=alert(1)>';
@@ -1552,10 +1592,10 @@ async function pruefeAppMitAuszug() {
 
     const felder = () => [...app.dialog.querySelectorAll('select')].filter((f) => f.name.startsWith('haendler '));
     gleich('App: Händler zum Prüfen zuerst, nach Betrag absteigend', felder().map((f) => f.name.slice(9)),
-      ['ausgabe/musterimmobilien', 'ausgabe/musterversicherungzürich', 'ausgabe/testladenbasel',
-        'ausgabe/musterverein', 'einnahme/beispielanna', 'ausgabe/imgsrcxonerroralert1', 'einnahme/musterag']);
+      ['ausgabe/testladenbasel', 'ausgabe/musterverein', 'einnahme/beispielanna', 'ausgabe/imgsrcxonerroralert1',
+        'einnahme/musterag', 'ausgabe/musterimmobilien', 'ausgabe/musterversicherungzürich']);
     const erkannte = () => [...app.dialog.querySelectorAll('details')]
-      .find((d) => d.firstChild.textContent === 'Sicher erkannt: 1 Händler');
+      .find((d) => d.firstChild.textContent === 'Sicher erkannt: 3 Händler');
     gleich('App: Sicher erkannte sind zugeklappt', [erkannte().open, erkannte().contains(felder().at(-1))], [false, true]);
     await new Promise((fertig) => {
       erkannte().addEventListener('toggle', fertig, { once: true });
@@ -1766,9 +1806,11 @@ async function pruefeAssistentZuordnen() {
   gleich('Zuordnen: Zwölf Monate, Anteil mit und Händler ohne Ausgaben aus Rechnungen',
     [offen.betrag, offen.gesamt, offen.anteil, offen.haendler.map((h) => [h.name, h.betrag, h.buchungen.length])],
     [5700, 6200, '91.9 %', [['Testshop', 5000, 2]]]);
-  gleich('Zuordnen: Die Rückfrage nennt alle Monate', pruefeUmordnen(a, 'testshop'), { anzahl: 3, sperrtAuszug: false });
-  await abgelehnt('Zuordnen: Sonstiges ist kein Ziel', () => ordneUm(a, 'testshop', 'Sonstiges', um('09:00')), EingabeFehler);
-  ordneUm(a, 'testshop', 'Shopping', um('09:00'));
+  const rueckfrage = pruefeUmordnen(a, 'ausgabe/testshop');
+  gleich('Zuordnen: Die Rückfrage nennt alle Monate', [rueckfrage.anzahl, rueckfrage.sperrtAuszug], [3, false]);
+  await abgelehnt('Zuordnen: Sonstiges ist kein Ziel',
+    () => ordneUm(a, 'ausgabe/testshop', 'Sonstiges', um('09:00')), EingabeFehler);
+  ordneUm(a, 'ausgabe/testshop', 'Shopping', um('09:00'));
   const { daten } = vereine('Zuordnen', a, b, basis);
   gleich('Zuordnen: Auch auf dem zweiten Gerät, anders Zugeordnetes und Rechnungen bleiben',
     jeKategorie(daten), ['CHF 7.00', 'CHF 60.00', 'CHF 5.00']);
@@ -1780,10 +1822,243 @@ async function pruefeAssistentZuordnen() {
   const ausAuszug = leereDaten(ZEIT);
   liesEin(ausAuszug, neuer);
   gleich('Zuordnen: Hinweis, wenn Buchungen aus dem letzten Auszug dabei sind',
-    [letzterAuszug(ausAuszug).gesperrt, pruefeUmordnen(ausAuszug, 'testshop').sperrtAuszug], [false, true]);
-  ordneUm(ausAuszug, 'testshop', 'Umbuchungen', um('11:00'));
+    [letzterAuszug(ausAuszug).gesperrt, pruefeUmordnen(ausAuszug, 'ausgabe/testshop').sperrtAuszug], [false, true]);
+  ordneUm(ausAuszug, 'ausgabe/testshop','Umbuchungen', um('11:00'));
   gleich('Zuordnen: Danach lässt er sich nicht mehr als Ganzes zurücknehmen',
     [letzterAuszug(ausAuszug).gesperrt, auswertung(pruefeDaten(ausAuszug), '2027-06', 'kategorie').gesamt], [true, 0]);
+}
+
+const KETTE = 'kette/ausgabe/testladen';
+const inKategorie = (daten, ...kategorien) => kategorien.map((k) => aktive(daten.buchungen)
+  .filter((b) => b.kategorie === k).reduce((bisher, b) => bisher + b.betrag, 0));
+const karte = (haendler, referenz, betrag) => (
+  feste('08.06.2027', `${KARTE}${haendler}`, referenz, betrag, '', '100.00'));
+
+function offeneLaeden() {
+  const daten = leereDaten(ZEIT);
+  for (const [haendler, ...betraegeDazu] of [
+    ['Testladen Basel', '10', '20', '30'], ['Testladen Bern', '40'], ['Testladen Zürich', '50'],
+    ['Restaurant Muster', '25'], ['Restaurant Beispiel', '35'],
+  ]) {
+    for (const betrag of betraegeDazu) zahle(daten, haendler, 'Sonstiges', betrag, '2027-05-10');
+  }
+  return daten;
+}
+
+function pruefeEinmalZuordnen() {
+  const daten = offeneLaeden();
+  const { haendler, vorschlaege } = nichtZugeordnete(daten, '2027-06');
+  gleich('Einmal zuordnen: Testladen steht einmal da, die Restaurants getrennt',
+    haendler.map((h) => [h.name, h.betrag, h.anzahl]),
+    [['Testladen', 15000, 5], ['Restaurant Beispiel', 3500, 1], ['Restaurant Muster', 2500, 1]]);
+  gleich('Einmal zuordnen: Vorschlag mit Grund nur für die Restaurants',
+    vorschlaege.map((h) => [h.name, h.vorschlag.kategorie, h.vorschlag.grund]),
+    [['Restaurant Beispiel', 'Essen gehen', 'Name enthält Restaurant'], ['Restaurant Muster', 'Essen gehen', 'Name enthält Restaurant']]);
+
+  gleich('Einmal zuordnen: «alle Testladen» ändert 5 Buchungen',
+    [ordneUm(daten, KETTE, 'Lebensmittel', um('09:00')), ...inKategorie(daten, 'Lebensmittel')], [5, 15000]);
+  const genf = liesEin(daten, [karte('Testladen Genf', 'K0001', '12.00')]);
+  gleich('Einmal zuordnen: Testladen Genf kommt ohne «bitte prüfen» dazu',
+    [genf.gruppen.map((g) => [g.kategorie, g.pruefen]), ...inKategorie(daten, 'Lebensmittel')], [[['Lebensmittel', false]], 16200]);
+
+  ordneZu(daten, 'ausgabe/testladenbern', 'Shopping', um('11:00'), 'Lebensmittel');
+  gleich('Einmal zuordnen: «nur Testladen Bern» auf Shopping', inKategorie(daten, 'Shopping', 'Lebensmittel'), [4000, 12200]);
+  liesEin(daten, [karte('Testladen Bern', 'K0002', '7.00'), karte('Testladen Lugano', 'K0003', '8.00')], '12:00');
+  gleich('Einmal zuordnen: Die Einzelregel geht der Kette vor',
+    ['zkb/K0002', 'zkb/K0003'].map((id) => satz(daten, id).kategorie), ['Shopping', 'Lebensmittel']);
+
+  uebernehmeVorschlaege(daten, vorschlaege.filter((h) => h.name === 'Restaurant Muster'), um('13:00'));
+  gleich('Alle Vorschläge übernehmen: Das abgewählte Restaurant bleibt in Sonstiges',
+    inKategorie(daten, 'Essen gehen', 'Sonstiges'), [2500, 3500]);
+  pruefeDaten(daten);
+}
+
+async function pruefeEinmalZuordnenRand() {
+  const einzeln = offeneLaeden();
+  ordneUm(einzeln, 'ausgabe/testladenbasel', 'Shopping', um('09:00'));
+  const [erster] = nichtZugeordnete(einzeln, '2027-06').haendler;
+  gleich('Nur Testladen Basel gelernt: Vorschlag für die übrigen',
+    [erster.name, erster.anzahl, erster.vorschlag.kategorie, erster.vorschlag.grund],
+    ['Testladen', 2, 'Shopping', 'wie Testladen Basel']);
+  gleich('Die Rückfrage zur Kette nennt die Ausnahme', pruefeUmordnen(einzeln, KETTE).ausnahmen, ['Testladen Basel']);
+  ordneUm(einzeln, KETTE, 'Lebensmittel', um('10:00'));
+  gleich('Eine spätere Kettenregel ändert die Einzelregel nicht', inKategorie(einzeln, 'Shopping', 'Lebensmittel'), [6000, 9000]);
+
+  const personen = leereDaten(ZEIT);
+  const twint = (nummer) => ['Anna', 'Peter'].map((name, i) => feste(
+    `0${7 + nummer}.06.2027`, `Belastung TWINT: Muster, ${name}`, `P${nummer}${i}`, `${nummer * 10 + i}.00`, '', '100.00'));
+  liesEin(personen, twint(1), '10:00', (w) => w.kategorien.set('ausgabe/musteranna', 'Freizeit'));
+  const zweite = liesEin(personen, twint(2), '11:00');
+  gleich('TWINT an Muster, Anna und Muster, Peter: keine Kette, die Regel gilt nur für Anna',
+    [zweite.gruppen.map((g) => g.kette), ...['zkb/P20', 'zkb/P21'].map((id) => satz(personen, id).kategorie)],
+    [[null, null], 'Freizeit', 'Sonstiges']);
+
+  const zurueck = offeneLaeden();
+  liesEin(zurueck, [karte('Testladen Genf', 'K0004', '12.00')], '10:00', (w) => w.kategorien.set(KETTE, 'Lebensmittel'));
+  gleich('In der Vorschau zugeordnet: frühere Buchungen wechseln mit', inKategorie(zurueck, 'Lebensmittel'), [16200]);
+  nimmAuszugZurueck(zurueck, letzterAuszug(zurueck).id, um('11:00'));
+  gleich('Zurückgenommen: Sie stehen wieder in Sonstiges, das Gelernte ist weg',
+    [...inKategorie(pruefeDaten(zurueck), 'Lebensmittel', 'Sonstiges'), aktive(zurueck.zuordnungen).length], [0, 21000, 0]);
+
+  const { a, b, basis } = zweiGeraete();
+  for (const [seite, name, betrag] of [[a, 'Tierarzt', '30'], [b, 'Tierarzt', '45']]) {
+    buchung(seite, 'ausgabe', speichereKategorie(seite, name, null, um('10:00')), betrag, '2027-05-10');
+  }
+  const { daten } = vereine('Beide Geräte legen Tierarzt an', a, b, basis);
+  gleich('Beide Geräte legen Tierarzt an: eine Kategorie mit beiden Buchungen',
+    [aktive(daten.kategorien).length, auswertung(daten, '2027-05', 'kategorie').gruppen.map((g) => [g.name, g.betrag])],
+    [1, [['Tierarzt', 7500]]]);
+  await abgelehnt('tierarzt als zweiter Name', () => speichereKategorie(daten, 'tierarzt', null, werk), EingabeFehler);
+}
+
+// Ein Bestand, wie ihn die Fassung 5 gespeichert hat.
+function pruefeVersionDrei() {
+  const alt = beispielA();
+  rechnung(alt, '80', '2027-06-20', 'monatlich');
+  speichereBudget(alt, { monat: '2027-05', kategorie: 'Lebensmittel', betrag: '400' }, null, werk);
+  liesEin(alt, BEISPIEL, '10:00', (w) => w.kategorien.set('ausgabe/musterverein', 'Freizeit'));
+  for (const auszug of alt.auszuege) {
+    delete auszug.umgeordnet;
+    delete auszug.bestaetigt;
+  }
+  alt.buchungen.forEach((b) => delete b.person);
+  delete alt.kategorien;
+  delete alt.bestaetigungen;
+  delete alt.vorgaben;
+  alt.version = 3;
+  const vorher = new Map();
+  for (const b of aktive(alt.buchungen).filter((x) => x.art === 'ausgabe' && x.kategorie !== 'Umbuchungen')) {
+    const schluessel = `${monatVon(b.datum)} ${b.kategorie}`;
+    vorher.set(schluessel, (vorher.get(schluessel) ?? 0) + b.betrag);
+  }
+  const inhalt = (d) => JSON.stringify([d.buchungen, d.rechnungen, d.budgets, d.zuordnungen, d.auszuege]);
+  const inhaltVorher = inhalt(alt);
+  const neu = pruefeDaten(structuredClone(alt));
+  gleich('Version 3 umgerechnet: jeder Monat und jede Kategorie mit derselben Summe',
+    ['2027-01', '2027-02', '2027-03', '2027-04', '2027-05'].flatMap((monat) => auswertung(neu, monat, 'kategorie').gruppen
+      .map((g) => `${monat} ${g.name} ${g.betrag}`)).sort(),
+    [...vorher].map(([schluessel, betrag]) => `${schluessel} ${betrag}`).sort());
+  gleich('Version 3 umgerechnet: kein Eintrag verloren oder geändert',
+    [neu.version, inhalt(neu) === inhaltVorher], [5, true]);
+  gleich('Version 3 umgerechnet: Der letzte Auszug lässt sich zurücknehmen', letzterAuszug(neu).gesperrt, false);
+}
+
+function pruefeBestaetigen() {
+  const mieten = (...tage) => {
+    const d = leereDaten(ZEIT);
+    zahle(d, 'Muster Immobilien', 'Wohnen', '1500', ...tage);
+    return d;
+  };
+  const antworte = (d, heute, zustand, uhrzeit = '09:00', weiterAb = null) => {
+    bestaetige(d, findeRegelmaessige(d, heute).eintraege[0], zustand, um(uhrzeit), weiterAb);
+    return pruefeDaten(d);
+  };
+  const stand = (d, heute = JUNI) => findeRegelmaessige(d, heute).eintraege
+    .map((e) => [e.name, e.betrag, e.faellig, Boolean(e.bestaetigt)]);
+  const erwartet = (d, heute = JUNI) => erwarteteZahlungen(d, heute, findeRegelmaessige(d, heute).eintraege).summe;
+  const fruehling = ['2027-03-01', '2027-04-01', '2027-05-01'];
+
+  const miete = mieten(...fruehling);
+  gleich('Bestätigen: Ohne «Stimmt» wird nichts erwartet', erwartet(miete), 0);
+  antworte(miete, JUNI, 'stimmt');
+  gleich('Bestätigen: Juni erwartet am 01.06.2027', [stand(miete), erwartet(miete)],
+    [[['Muster Immobilien', 150000, '2027-06-01', true]], 150000]);
+  const bezahlt = structuredClone(miete);
+  liesEin(bezahlt, [feste('01.06.2027', MIETE[1], 'N0001', '1500.00', '', '100.00')]);
+  gleich('Bestätigen: Mit der Zahlung aus dem Auszug verschwindet es, nächste am 01.07.2027, keine Rechnung',
+    [stand(bezahlt), erwartet(bezahlt), bezahlt.rechnungen.length],
+    [[['Muster Immobilien', 150000, '2027-07-01', true]], 0, 0]);
+  const teurer = structuredClone(miete);
+  liesEin(teurer, [feste('01.06.2027', MIETE[1], 'N0001', '1550.00', '', '100.00')]);
+  gleich('Bestätigen: Betrag steigt auf 1’550.00, gleicher Eintrag ohne neue Frage', [stand(teurer), totale(teurer)[1]],
+    [[['Muster Immobilien', 155000, '2027-07-01', true]], 'CHF 18’600.00']);
+  const mitRechnung = structuredClone(miete);
+  rechnung(mitRechnung, '1500', '2027-06-03', 'keine', 'Muster Hauswart');
+  gleich('Bestätigen: Eine offene Rechnung über denselben Betrag zählt nicht doppelt', erwartet(mitRechnung), 0);
+
+  const jaehrlich = leereDaten(ZEIT);
+  zahle(jaehrlich, 'Muster Versicherung', 'Versicherungen', '600', '2027-03-15');
+  bestaetige(jaehrlich, {
+    name: 'Muster Versicherung', betrag: 60000, datum: '2027-03-15', wiederholung: 'jaehrlich',
+  }, 'stimmt', werk);
+  gleich('Bestätigen: Von Hand auf jährlich', [totale(jaehrlich), stand(jaehrlich)[0][2]],
+    [[1, 'CHF 600.00', 'CHF 50.00'], '2028-03-15']);
+
+  const { a, b, basis } = zweiGeraete((d) => zahle(d, 'Muster Immobilien', 'Wohnen', '1500', ...fruehling));
+  antworte(a, JUNI, 'nicht');
+  zahle(b, 'Muster Immobilien', 'Wohnen', '1500', '2027-06-01');
+  gleich('«Kommt nicht wieder»: weg', stand(a), []);
+  gleich('«Kommt nicht wieder»: weg auch nach weiteren Zahlungen und auf dem anderen Gerät',
+    stand(vereine('Kommt nicht wieder', a, b, basis).daten), []);
+
+  const still = antworte(mieten('2027-01-01', '2027-02-01', '2027-03-01'), '2027-03-10', 'stimmt');
+  gleich('Ausgeblieben erst ab dem 46. Tag nach dem Termin', ['2027-05-16', '2027-05-17']
+    .map((tag) => findeRegelmaessige(still, tag).eintraege[0].ausgeblieben), [false, true]);
+  const weiter = antworte(structuredClone(still), '2027-05-17', 'stimmt', '10:00', '2027-05-17');
+  gleich('«Läuft weiter»: wieder erwartet am 01.06.2027',
+    findeRegelmaessige(weiter, '2027-05-17').eintraege.map((e) => [e.ausgeblieben, e.faellig]), [[false, '2027-06-01']]);
+  gleich('«Beendet»: weg', stand(antworte(still, '2027-05-17', 'beendet', '10:00'), '2027-05-17'), []);
+
+  const abos = leereDaten(ZEIT);
+  zahle(abos, 'Test', 'Freizeit', '5', '2027-03-05', '2027-04-05', '2027-05-05');
+  zahle(abos, 'Test', 'Freizeit', '11', '2027-03-20', '2027-04-20', '2027-05-20');
+  for (const e of findeRegelmaessige(abos, JUNI).eintraege) bestaetige(abos, e, 'stimmt', um('09:00'));
+  zahle(abos, 'Test', 'Freizeit', '5', '2027-06-05');
+  gleich('Zwei Abos an derselben Stelle führen sich getrennt nach', stand(abos),
+    [['Test', 1100, '2027-06-20', true], ['Test', 500, '2027-07-05', true]]);
+
+  const reihe = leereDaten(ZEIT);
+  rechnung(reihe, '1500', '2027-01-25', 'monatlich', 'Muster Immobilien');
+  liesEin(reihe, BEISPIEL, '10:00', mitTreffern(reihe, BEISPIEL));
+  const danach = liesEin(reihe, [feste('24.02.2027', MIETE[1], 'L0009', '1500.00', '', '4000.00')], '11:00');
+  gleich('Rechnungsreihe einmal bestätigt: beim nächsten Auszug vorausgewählt',
+    [danach.fragen.length, danach.offen, danach.bezahlte], [1, 0, 1]);
+}
+
+function pruefeVieleRegeln() {
+  const daten = leereDaten(ZEIT);
+  const buchstaben = (i) => String.fromCharCode(97 + (i % 26), 97 + Math.floor(i / 26));
+  const namen = Array.from({ length: 500 }, (_, i) => `Testort${buchstaben(i >> 1)} ${i % 2 ? 'Nord' : 'Süd'}`);
+  for (let i = 0; i < 5000; i += 1) {
+    zahle(daten, namen[i % 500], 'Sonstiges', String(1 + (i % 97)), plusTage(JUNI, -(i % 360)));
+  }
+  for (const name of namen.slice(0, 300)) {
+    hinzufuegen(daten.zuordnungen, { art: 'ausgabe', haendler: name, kategorie: 'Shopping' }, werk,
+      `ausgabe/${name.replace(' ', '').toLowerCase()}`);
+  }
+  const zeilen = Array.from({ length: 200 }, (_, i) => karte(namen[i * 2], `V${1000 + i}`, '12.00'));
+  const beginn = performance.now();
+  const offen = nichtZugeordnete(daten, '2027-06');
+  findeRegelmaessige(daten, JUNI);
+  const vorschau200 = liesEin(daten, zeilen);
+  const dauer = Math.round(performance.now() - beginn);
+  gleich('300 Regeln: Sie gelten in der Vorschau', [offen.haendler.length, vorschau200.gruppen.filter((g) => !g.pruefen).length],
+    [20, 150]);
+  zeile('Assistent und Vorschau mit 5’000 Buchungen und 300 Regeln rechnen', dauer <= 3000, 'höchstens 3000 ms', `${dauer} ms`);
+}
+
+async function pruefeAppMitHaken() {
+  const daten = leereDaten(ZEIT);
+  for (const ort of ['Basel', 'Bern', 'Zürich']) zahle(daten, `Testladen ${ort}`, 'Sonstiges', '10', heuteHier());
+  await mitApp(neuesTestGithub(), { daten, zugang: testZugang(true), basis: daten }, async (app) => {
+    const setze = async (haendler, kategorie, fuerAlle) => {
+      app.klicke('Buchungen');
+      [...app.inhalt.querySelectorAll('button')].find((k) => k.textContent.includes(haendler)).click();
+      const feld = [...app.dialog.querySelectorAll('select')].find((f) => [...f.options].some((o) => o.value === kategorie));
+      feld.value = kategorie;
+      feld.dispatchEvent(new Event('change'));
+      const haken = app.dialog.querySelector('input[name="fueralle"]');
+      if (haken.checked !== fuerAlle) haken.click();
+      app.bestaetige();
+      await app.dialogZu();
+      const stand = await entschluessle(app.tresor, await app.speicher.lies());
+      return [stand.buchungen.filter((b) => b.kategorie === kategorie).length, aktive(stand.zuordnungen).length];
+    };
+    gleich('App: Buchung ohne Haken geändert: nur diese eine, nichts gelernt',
+      await setze('Testladen Bern', 'Shopping', false), [1, 0]);
+    gleich('App: Buchung mit Haken geändert: alle dieser Stelle in Sonstiges, einmal gelernt',
+      await setze('Testladen Basel', 'Lebensmittel', true), [2, 1]);
+  });
 }
 
 // Die App rechnet mit dem echten Datum, darum liegen diese Daten vor dem heutigen Tag.
@@ -1812,8 +2087,8 @@ async function pruefeAppMitAssistent() {
     gleich('App: Die Übersicht zeigt das teurere Abo',
       app.absaetze().filter((p) => p.includes('teurer geworden')).length, 1);
     app.klicke('Zum Assistenten');
-    gleich('App: Vier Abschnitte von oben nach unten', [...inhalt.querySelectorAll('h2')].map((h) => h.textContent),
-      ['Das fällt auf', 'Kommt immer wieder', 'Verlauf', 'Noch nicht zugeordnet']);
+    gleich('App: Fünf Abschnitte von oben nach unten', [...inhalt.querySelectorAll('h2')].map((h) => h.textContent),
+      ['Das fällt auf', 'Kommt immer wieder', 'Verlauf', 'Noch nicht zugeordnet', 'Frage an die KI']);
     [...inhalt.querySelectorAll('button.buchung')].find((k) => k.textContent.startsWith(formatMonat(letzter))).click();
     gleich('App: Antippen im Verlauf öffnet die Auswertung dieses Monats',
       app.absaetze().some((p) => p.startsWith(`Ausgaben im ${formatMonat(letzter)}: `)), true);
@@ -1857,19 +2132,20 @@ async function pruefeAppMitAssistent() {
     gleich('App: Zuordnen speichert alles auf einmal',
       (await gespeichert()).buchungen.filter((b) => b.kategorie === 'Shopping').length, 3);
 
-    app.klicke('Als Rechnung erfassen');
-    gleich('App: Dieselbe Rückfrage wie nach dem Einlesen',
-      app.dialog.querySelector('h2').textContent, 'Monatliche Rechnung anlegen?');
-    app.bestaetige();
-    await app.dialogZu();
-    const [angelegt] = (await gespeichert()).rechnungen;
-    gleich('App: Die Rechnung ersetzt die erkannte Zahlung',
-      [angelegt.empfaenger, angelegt.betrag, angelegt.wiederholung, app.text().includes('aus Rechnung, fällig'),
-        app.text().includes('Total CHF 18’700.80 im Jahr')], ['Muster Immobilien', 150000, 'monatlich', true, true]);
+    gleich('App: «Als Rechnung erfassen» gibt es nicht mehr', app.text().includes('Als Rechnung erfassen'), false);
+    app.klicke('Stimmt');
+    await warteBis('Bestätigt', () => app.text().includes('bestätigt, nächste am'));
+    const { rechnungen, bestaetigungen } = await gespeichert();
+    gleich('App: «Stimmt» merkt sich die Zahlung und legt keine Rechnung an',
+      [bestaetigungen.map((b) => [b.haendler, b.zustand]), rechnungen.length, app.text().includes('Total CHF 18’700.80 im Jahr')],
+      [[['Muster Immobilien', 'stimmt']], 0, true]);
 
     app.sperre();
     gleich('App: Sperren leert den Assistenten', app.text(), '');
     await app.entsperre();
+    app.klicke('Übersicht');
+    gleich('App: Die Übersicht zeigt, was im laufenden Monat noch erwartet wird',
+      ['Erwartete Zahlungen', 'nach erwarteten Zahlungen'].map((text) => app.text().includes(text)), [true, true]);
     app.klicke('Buchungen');
     gleich('App: Danach beginnt es wieder mit der Liste', app.finde('Liste').getAttribute('aria-pressed'), 'true');
   });
@@ -1901,11 +2177,867 @@ async function pruefeAppMitVielenUndOhneBuchungen() {
   });
 }
 
+// ---------- Rechnungen einlesen und erinnern ----------
+
+const angaben = (...teile) => ['', '', 'S1', ...teile].join('/');
+
+// Der Text eines erfundenen QR-Codes. «anders» ersetzt einzelne Zeilen.
+function qrText(anders = {}) {
+  return Object.assign(Array(32).fill(''), {
+    0: 'SPC', 1: '0200', 2: '1', 3: 'CH4431999123000889012', 4: 'S', 5: 'Muster Zahnarzt AG', 6: 'Musterweg',
+    7: '1', 8: '8000', 9: 'Zürich', 10: 'CH', 18: '240.50', 19: 'CHF', 27: 'QRR',
+    28: '210000000003139471430009017', 30: 'EPD', 31: angaben('11', '270601', '40', '0:30'),
+  }, anders).join('\n');
+}
+
+function pruefeQrRechnung() {
+  const faellig = (anders, text = '') => deuteFund([qrText(anders)], text)[0].faellig || '';
+  const ohne = { 31: '' };
+  gleich('QR: Rechnungsdatum plus 30 Tage', faellig(), '2027-07-01');
+  gleich('QR: Skonto zählt nicht, es gelten 30 Tage', faellig({ 31: angaben('11', '270601', '40', '2:10;0:30') }), '2027-07-01');
+  gleich('QR: Ohne Rechnungsangaben bleibt die Fälligkeit leer', faellig(ohne), '');
+  const text = 'Rechnungsdatum 01.06.2027, zahlbar bis 25.06.2027';
+  gleich('PDF: Datum bei «zahlbar bis»', faellig(ohne, text), '2027-06-25');
+  gleich('PDF: Zwei verschiedene Daten, Fälligkeit leer', faellig(ohne, `${text}, fällig am 28.06.2027`), '');
+  gleich('Zwei Rechnungen in einer Datei: beide zur Wahl, das Datum im Text zählt nicht',
+    deuteFund([qrText(), qrText({ 18: '99.00', 31: '' })], text).map((r) => [r.betrag, r.faellig]),
+    [[24050, '2027-07-01'], [9900, '']]);
+  gleich('QR: Betrag leer',leseQrText(qrText({ 18: '' })).betrag, null);
+  gleich('QR: Andere Zeilenumbrüche', leseQrText(qrText().replaceAll('\n', '\r\n')), leseQrText(qrText()));
+  gleich('QR: Adressart K', leseQrText(qrText({ 4: 'K', 6: 'Musterweg 1', 7: '8000 Zürich', 8: '', 9: '' })).empfaenger,
+    'Muster Zahnarzt AG');
+  const { iban, referenz } = leseQrText(qrText());
+  gleich('Prüfziffern: richtig, IBAN falsch, Referenz falsch',
+    [{ iban, referenz }, { iban: iban.replace('CH44', 'CH45'), referenz }, { iban, referenz: referenz.replace(/7$/, '8') }]
+      .map((konto) => warnungenZu(konto).length), [0, 1, 1]);
+  const meldung = (code) => {
+    try {
+      deuteFund([code], '');
+      return 'angenommen';
+    } catch (fehler) {
+      return fehler.message;
+    }
+  };
+  gleich('QR in EUR abgelehnt', meldung(qrText({ 19: 'EUR' })).startsWith('Diese Rechnung lautet auf EUR.'), true);
+  gleich('QR mit Webadresse abgelehnt', meldung(new URL('zahlen', document.baseURI).href).includes('keine Schweizer QR-Rechnung'), true);
+}
+
+function pruefeErinnern() {
+  const termin = (faellig, uhrzeit = '10:00') => terminTag(faellig, 3, '2027-06-10', uhrzeit);
+  gleich('Termin: 3 Tage vorher, sonst der nächste Morgen, sonst keiner',
+    ['2027-07-01', '2027-06-12', '2027-06-10'].map((tag) => termin(tag)), ['2027-06-28', '2027-06-11', null]);
+  gleich('Termin heute: vor 09:00 noch möglich, danach morgen',
+    [termin('2027-06-13', '08:00'), termin('2027-06-13')], ['2027-06-10', '2027-06-11']);
+  const a = leereDaten(ZEIT);
+  rechnung(a, '80', '2027-06-20');
+  const b = structuredClone(a);
+  const alt = structuredClone(a);
+  delete alt.vorgaben;
+  alt.version = 4;
+  const neu = pruefeDaten(alt);
+  gleich('Bestand der Version 4 öffnet sich mit Vorlaufzeit 3', [neu.version, vorlaufzeit(neu), neu.rechnungen],
+    [5, 3, a.rechnungen]);
+  setzeVorlaufzeit(a, 5, um('10:00'));
+  gleich('Vorlaufzeit nach dem Abgleich auf beiden Geräten gleich',
+    [[a, b], [b, a]].map(([x, y]) => vorlaufzeit(fuehreZusammen(x, y).daten)), [5, 5]);
+}
+
+async function beispielBild() {
+  const bild = new Image();
+  bild.src = 'fremd/beispiel-qr.png';
+  await bild.decode();
+  const flaeche = document.createElement('canvas');
+  [flaeche.width, flaeche.height] = [bild.naturalWidth, bild.naturalHeight];
+  flaeche.getContext('2d').drawImage(bild, 0, 0);
+  return new File([await new Promise((fertig) => { flaeche.toBlob(fertig); })], 'foto.png', { type: 'image/png' });
+}
+
+// Das Beispiel-PDF liefert nur «start.py» als Skript, bei GitHub fehlt es.
+async function beispielPdf() {
+  const da = await new Promise((fertig) => {
+    const skript = document.createElement('script');
+    skript.src = 'fremd/beispiel-rechnung.js';
+    skript.onload = () => fertig(true);
+    skript.onerror = () => fertig(false);
+    document.head.append(skript);
+  });
+  if (!da) return null;
+  return new File([Uint8Array.from(atob(window.beispielRechnung), (z) => z.charCodeAt(0))], 'rechnung.pdf');
+}
+
+function verschluesseltesPdf() {
+  let pdf = '%PDF-1.4\n';
+  const stellen = [
+    '<< /Type /Catalog /Pages 2 0 R >>', '<< /Type /Pages /Kids [] /Count 0 >>',
+    `<< /Filter /Standard /V 1 /R 2 /P -4 /O <${'41'.repeat(32)}> /U <${'42'.repeat(32)}> >>`,
+  ].map((inhalt, i) => {
+    const stelle = pdf.length;
+    pdf += `${i + 1} 0 obj\n${inhalt}\nendobj\n`;
+    return `${String(stelle).padStart(10, '0')} 00000 n \n`;
+  });
+  const beginn = pdf.length;
+  pdf += `xref\n0 4\n0000000000 65535 f \n${stellen.join('')}trailer\n`
+    + `<< /Size 4 /Root 1 0 R /Encrypt 3 0 R /ID [<00> <00>] >>\nstartxref\n${beginn}\n%%EOF\n`;
+  return new File([pdf], 'geschuetzt.pdf');
+}
+
+async function pruefeAppMitRechnungen() {
+  const boese = '<img src=x onerror=alert(1)>';
+  const daten = leereDaten(ZEIT);
+  rechnung(daten, '10', '2027-06-09', 'keine', boese);
+  rechnung(daten, '20', '2027-06-13', 'keine', 'Drei Tage AG');
+  rechnung(daten, '30', '2027-06-14', 'keine', 'Vier Tage AG');
+  bezahleRechnung(daten, rechnung(daten, '40', '2027-05-25', 'monatlich', 'Folge AG').id, '2027-05-25', werk);
+  let tagImJuni = 10;
+  const uhr = () => new Date(2027, 5, tagImJuni, 10, 0);
+  await mitApp(neuesTestGithub(), { daten, zugang: testZugang(true), basis: daten, uhr }, async (app) => {
+    const { dialog, inhalt } = app;
+    const gespeicherte = async () => aktive((await entschluessle(app.tresor, await app.speicher.lies())).rechnungen);
+    const werte = () => [...dialog.querySelectorAll('input')].map((feld) => feld.value);
+    const datum = () => dialog.querySelector('input[type="date"]').value;
+    const zeigt = (text) => warteBis(text, () => dialog.open && dialog.textContent.includes(text));
+    const liesDatei = async (datei, titel) => {
+      app.klicke('Rechnungen');
+      app.klicke('Rechnung einlesen');
+      const ablage = new DataTransfer();
+      ablage.items.add(datei);
+      dialog.querySelector('input').files = ablage.files;
+      app.bestaetige();
+      await zeigt(titel);
+    };
+    const abbrechen = async () => {
+      app.klicke('Abbrechen');
+      await app.dialogZu();
+    };
+    const pruefen = 'Rechnung prüfen und speichern';
+
+    app.klicke('Übersicht');
+    const abschnitt = [...inhalt.querySelectorAll('h2')].find((h) => h.textContent === 'Jetzt daran denken').parentElement;
+    gleich('App: Erinnert an Überfälliges und an die nächsten 3 Tage, der Empfänger ist nur Text',
+      [[boese, 'Drei Tage AG', 'Vier Tage AG'].map((name) => abschnitt.textContent.includes(name)),
+        inhalt.querySelectorAll('img').length], [[true, true, false], 0]);
+
+    const bild = await beispielBild();
+    await liesDatei(bild, pruefen);
+    gleich('App: Bild eingelesen, Formular ausgefüllt', [werte().includes('240.50'), datum()], [true, '2027-07-01']);
+    gleich('App: Vor dem Speichern steht nichts in der Liste', (await gespeicherte()).length, 5);
+    app.bestaetige();
+    await zeigt('Rechnung gespeichert');
+    const neue = (await gespeicherte()).find((r) => r.empfaenger === 'Muster Zahnarzt AG');
+    gleich('App: Nach dem Speichern samt IBAN erfasst', [neue.betrag, neue.faellig, neue.iban],
+      [24050, '2027-07-01', 'CH4431999123000889012']);
+
+    const kennung = (kalender) => kalender.match(/^UID:(.*)$/m)[1];
+    const erste = await fangeDownload(() => app.bestaetige());
+    await app.dialogZu();
+    const ausListe = async (name) => {
+      const karte = [...inhalt.querySelectorAll('.karte')].find((k) => k.textContent.includes(name) && k.textContent.includes('In Kalender'));
+      [...karte.querySelectorAll('button')].find((k) => k.textContent === 'In Kalender').click();
+      await warteBis('Kalender', () => dialog.open);
+      const kalender = await fangeDownload(() => app.bestaetige());
+      await app.dialogZu();
+      return kalender;
+    };
+    gleich('App: Kalenderdatei mit Termin und Alarm, ohne Angaben zur Rechnung',
+      ['Rechnung fällig', '20270628T090000', 'BEGIN:VALARM', 'Zahnarzt', '240.50', 'CH44', neue.referenz, neue.id]
+        .map((teil) => erste.includes(teil)), [true, true, true, false, false, false, false, false]);
+    // Ab dem 24.06. steht die Rechnung vom 01.07. in der Liste des laufenden Monats.
+    tagImJuni = 24;
+    app.klicke('Rechnungen');
+    gleich('App: Gleiche Rechnung, gleiche Kennung', kennung(await ausListe('Muster Zahnarzt AG')), kennung(erste));
+    gleich('App: Kennung einer Folgerechnung verrät kein Datum', kennung(await ausListe('Folge AG')).includes('2027-06'), false);
+
+    await liesDatei(bild, pruefen);
+    gleich('App: Gleiche Rechnung nochmals, Warnung nennt die bestehende',
+      dialog.textContent.includes('vermutlich schon erfasst: Muster Zahnarzt AG'), true);
+    await abbrechen();
+
+    const pdf = await beispielPdf();
+    if (pdf) {
+      await liesDatei(pdf, pruefen);
+      gleich('App: PDF mit zwei Daten, Fälligkeit leer, der Hinweis nennt beide',
+        [datum(), ...['01.07.2027', '25.06.2027'].map((tag) => dialog.textContent.includes(tag))], ['', true, true]);
+      app.bestaetige();
+      await warte(300);
+      gleich('App: Ohne Datum lässt sich nicht speichern', [dialog.open, (await gespeicherte()).length], [true, 6]);
+      await abbrechen();
+    } else {
+      zeile('App: PDF einlesen', false, 'eingelesen', 'nur am Computer mit Start.bat geprüft');
+    }
+
+    for (const [datei, meldung] of [
+      [new File(['%PDF-1.7 kaputt'], 'kaputt.pdf'), 'beschädigt'],
+      [verschluesseltesPdf(), 'mit einem Passwort geschützt'],
+      [new File([new Uint8Array(20 * 1024 * 1024 + 1)], 'gross.pdf'), 'grösser als 20 MB'],
+    ]) {
+      await liesDatei(datei, 'Nicht eingelesen');
+      gleich(`App: ${datei.name} wird verständlich abgelehnt`,
+        [dialog.textContent.includes(meldung), Boolean(app.finde('Von Hand erfassen'))], [true, true]);
+      await abbrechen();
+    }
+    gleich('App: Danach läuft sie weiter, nichts kam dazu', (await gespeicherte()).length, 6);
+
+    const rahmen = inhalt.parentElement;
+    rahmen.hidden = false;
+    rahmen.style.width = '375px';
+    gleich('App: Bei 375 Pixeln läuft nichts hinaus', ['Übersicht', 'Rechnungen', 'Mehr'].map((ansicht) => {
+      app.klicke(ansicht);
+      return inhalt.scrollWidth <= inhalt.clientWidth;
+    }), [true, true, true]);
+    rahmen.hidden = true;
+  });
+}
+
+// ---------- Fragen an die KI ----------
+
+const KI_SCHLUESSEL = 'sk-ant-erfunden-0000000000';
+const KI_GEHEIM = [
+  'Geheimladen', 'Muster, Anna', 'Privatnotiz', 'Geheimpraxis', 'CH4431999123000889012', SCHLUESSEL, KI_SCHLUESSEL,
+];
+
+function kiDaten() {
+  const daten = leereDaten(ZEIT);
+  const erfasse = (art, haendler, kategorie, betrag) => speichereBuchung(daten, {
+    art, haendler, betrag, datum: '2027-06-05', kategorie, notiz: 'Privatnotiz',
+  }, null, werk);
+  erfasse('ausgabe', 'Geheimladen', 'Lebensmittel', '100');
+  erfasse('ausgabe', 'Muster, Anna', 'Lebensmittel', '50');
+  erfasse('ausgabe', 'Geheimladen', 'Umbuchungen', '999');
+  speichereRechnung(daten, {
+    empfaenger: 'Geheimpraxis', betrag: '240.50', faellig: '2027-06-20', kategorie: 'Sonstiges',
+    notiz: 'Privatnotiz', wiederholung: 'monatlich', iban: 'CH4431999123000889012',
+  }, null, werk);
+  speichereBudget(daten, { monat: '2027-06', kategorie: 'Lebensmittel', betrag: '400' }, null, werk);
+  return daten;
+}
+
+const alsAntwort = (inhalt, status = 200) => new Response(JSON.stringify(inhalt), { status });
+const kiText = (text, grund = 'end_turn') => alsAntwort({
+  stop_reason: grund, content: [{ type: 'text', text }], usage: { input_tokens: 1000, output_tokens: 500 },
+});
+const ohneNetz = () => { throw new TypeError('Kein Netz'); };
+const bisAbbruch = ({ signal }) => new Promise((_, lehneAb) => {
+  signal.addEventListener('abort', () => lehneAb(new DOMException('Abbruch', 'AbortError')));
+});
+
+async function pruefeKi() {
+  const koerper = stelleFrageZusammen(kiDaten(), '2027-06', '2027-06-10', ' Wie viel? ');
+  const { content } = koerper.messages[0];
+  gleich('KI: Zwei Einkäufe ergeben eine Summe, Umbuchungen zählen nicht',
+    ['Juni 2027: Einnahmen 0.00, Ausgaben 150.00', '- Lebensmittel: 150.00', '100.00', '999.00']
+      .map((teil) => content.includes(teil)), [true, true, false, false]);
+  gleich('KI: Zwölf Monate, Budget, Jahressumme und Frage stehen da',
+    ['Juli 2026:', 'Juni 2026:', '- Lebensmittel: 400.00', 'Summe im Jahr: 2886.00', '240.50', 'Frage: Wie viel?']
+      .map((teil) => content.includes(teil)), [true, false, true, true, false, true]);
+  gleich('KI: Nur die vorgesehenen Felder', Object.keys(koerper).sort(),
+    ['fallbacks', 'max_tokens', 'messages', 'model', 'output_config', 'system']);
+  for (const [was, text] of [['Leere', ' '], ['Zu lange', 'x'.repeat(501)], ['Mit Schlüssel', KI_SCHLUESSEL]]) {
+    await abgelehnt(`KI: ${was} Frage`, () => stelleFrageZusammen(kiDaten(), '2027-06', '2027-06-10', text), EingabeFehler);
+  }
+  gleich('KI: 1’000 Token Eingabe und 500 Ausgabe', ungefaehreKosten({ input_tokens: 1000, output_tokens: 500 }).toFixed(3), '0.014');
+
+  const fehler = (typ, message) => ({ type: 'error', error: { type: typ, message: `${message} ${KI_SCHLUESSEL}` } });
+  const abgelaufen = new AbortController();
+  abgelaufen.abort(ZU_LANGE);
+  for (const [was, antworte, art, signal] of [
+    ['401', () => alsAntwort(fehler('authentication_error', 'invalid'), 401), 'schluessel'],
+    ['400 ohne Guthaben', () => alsAntwort(fehler('invalid_request_error', 'Your credit balance is too low'), 400), 'guthaben'],
+    ['anderes 400', () => alsAntwort(fehler('invalid_request_error', 'invalid'), 400), 'anfrage'],
+    ['403', () => alsAntwort({}, 403), 'berechtigung'],
+    ['404', () => alsAntwort({}, 404), 'modell'],
+    ['429', () => alsAntwort({}, 429), 'zuViele'],
+    ['500', () => new Response('kein JSON', { status: 500 }), 'ueberlastet'],
+    ['529', () => alsAntwort({}, 529), 'ueberlastet'],
+    ['kein Netz', ohneNetz, 'offline'],
+    ['unlesbare Antwort', () => new Response('<html>'), 'antwort'],
+    ['refusal', () => kiText('Teil', 'refusal'), 'abgelehnt'],
+    ['max_tokens ohne Text', () => kiText('', 'max_tokens'), 'zuLang'],
+    ['Zeitgrenze', bisAbbruch, 'frist', abgelaufen.signal],
+  ]) {
+    let anfragen = 0;
+    const netz = async (_, optionen) => { anfragen += 1; return antworte(optionen); };
+    const ergebnis = await frageKi(KI_SCHLUESSEL, koerper, netz, signal).catch((f) => f);
+    gleich(`KI: Verständliche Meldung, nie ein zweiter Versuch: ${was}`,
+      [ergebnis instanceof KiFehler, ergebnis.art, Boolean(ergebnis.message), String(ergebnis.message).includes(KI_SCHLUESSEL), anfragen],
+      [true, art, true, false, signal ? 0 : 1]);
+  }
+  const lang = await frageKi(KI_SCHLUESSEL, koerper, async () => kiText('Anfang', 'max_tokens'));
+  gleich('KI: Zu lange Antwort erscheint und gilt als abgeschnitten', [lang.text, lang.abgeschnitten], ['Anfang', true]);
+}
+
+async function pruefeAppMitKi() {
+  const daten = kiDaten();
+  const github = neuesTestGithub();
+  const anfragen = [];
+  let antworte = () => kiText('Alles gut.');
+  const netzGithub = github.netz;
+  github.netz = async (adresse, optionen) => {
+    if (new URL(adresse).hostname !== 'api.anthropic.com') return netzGithub(adresse, optionen);
+    anfragen.push({ adresse, ...optionen });
+    return antworte(optionen);
+  };
+  const uhr = () => new Date(2027, 5, 10, 10, 0);
+  await mitApp(github, { daten, zugang: testZugang(true), basis: daten, uhr }, async (app) => {
+    const { dialog, inhalt } = app;
+    const feld = () => inhalt.querySelector('.ki textarea');
+    const zumAssistenten = () => {
+      app.klicke('Buchungen');
+      app.klicke('Assistent');
+    };
+    const oeffneVorschau = (text) => {
+      feld().value = text;
+      feld().dispatchEvent(new Event('input'));
+      app.klicke('Vorschau');
+    };
+    const sende = async () => {
+      oeffneVorschau('Wie viel gebe ich aus?');
+      app.bestaetige();
+      await app.dialogZu();
+    };
+    const hatAntwort = () => app.text().includes('KI-Antwort, kann falsch sein');
+
+    zumAssistenten();
+    gleich('App: KI ist am Anfang ausgeschaltet, ohne Fragefeld',
+      [feld(), Boolean(app.finde('Einrichten')), anfragen.length], [null, true, 0]);
+    app.klicke('Einrichten');
+    const meldungNach = async (schluessel) => {
+      app.bestaetige('on', schluessel);
+      await warteBis('Meldung im Dialog', () => dialog.querySelector('.fehler')?.textContent);
+      return dialog.querySelector('.fehler').textContent;
+    };
+    const ohneHaken = await meldungNach(KI_SCHLUESSEL);
+    dialog.querySelector('input[type="checkbox"]').checked = true;
+    const ohneSchluessel = await meldungNach('');
+    gleich('App: Ohne Haken oder Schlüssel lässt sich die KI nicht einschalten',
+      [ohneHaken.includes('Das ist mir klar'), ohneSchluessel.includes('Schlüssel'), await app.speicher.lies('ki'), feld()],
+      [true, true, null, null]);
+    app.bestaetige('on', KI_SCHLUESSEL);
+    await app.dialogZu();
+    gleich('App: Eingeschaltet, der Schlüssel liegt nur verschlüsselt da und erscheint nicht',
+      [Boolean(feld()), (await entschluessle(app.tresor, await app.speicher.lies('ki'))).schluessel === KI_SCHLUESSEL,
+        inhalt.innerText.includes(KI_SCHLUESSEL)], [true, true, false]);
+
+    antworte = () => alsAntwort({
+      stop_reason: 'end_turn', usage: { input_tokens: 1000, output_tokens: 500 },
+      content: [{ type: 'text', text: '<img src=x onerror=alert(1)>' }, { type: 'unbekannt', text: 'Verborgenes' },
+        { type: 'text', text: ' Zweiter Teil' }],
+    });
+    oeffneVorschau('Wofür gebe ich am meisten aus?');
+    const vorschauText = dialog.textContent;
+    const passt = [...dialog.querySelectorAll('.notiz')].every((p) => p.scrollWidth <= p.clientWidth);
+    await warte(300);
+    gleich('App: Die Vorschau sendet nichts', anfragen.length, 0);
+    app.bestaetige();
+    await warteBis('Antwort der KI', hatAntwort);
+    const [{ adresse, method, headers, body }] = anfragen;
+    const { messages, system, ...weitere } = JSON.parse(body);
+    const gesendetes = [...messages.map((n) => n.content), system, ...Object.entries(weitere).flat()
+      .map((wert) => (typeof wert === 'string' ? wert : JSON.stringify(wert)))];
+    gleich('App: «Senden» ergibt genau eine Anfrage, alles darin stand in der Vorschau',
+      [anfragen.length, method, new URL(adresse).pathname, gesendetes.filter((teil) => !vorschauText.includes(teil)), passt],
+      [1, 'POST', '/v1/messages', [], true]);
+    gleich('App: Gesendet wird die Summe, nichts Vertrauliches',
+      [body.includes('- Lebensmittel: 150.00'), KI_GEHEIM.filter((teil) => (body + adresse).includes(teil))], [true, []]);
+    gleich('App: Der KI-Schlüssel steht nur in seiner Kopfzeile, jener für GitHub nirgends',
+      [Object.keys(headers).filter((name) => headers[name].includes(KI_SCHLUESSEL)), JSON.stringify(headers).includes(SCHLUESSEL)],
+      [['x-api-key'], false]);
+    gleich('App: Die Antwort ist nur Text, beide Textblöcke erscheinen, der unbekannte nicht',
+      [app.text().includes('<img src=x onerror=alert(1)> Zweiter Teil'), app.text().includes('Verborgenes'),
+        inhalt.querySelectorAll('img').length], [true, false, 0]);
+    gleich('App: Ungefähre Kosten', app.text().includes('ungefähr 0.014 USD'), true);
+
+    const rahmen = inhalt.parentElement;
+    rahmen.hidden = false;
+    rahmen.style.width = '375px';
+    const schmal = [inhalt.scrollWidth <= inhalt.clientWidth];
+    app.klicke('Mehr');
+    schmal.push(inhalt.scrollWidth <= inhalt.clientWidth);
+    rahmen.hidden = true;
+    gleich('App: KI bei 375 Pixeln, nichts läuft hinaus', schmal, [true, true]);
+    zumAssistenten();
+
+    for (const [was, antwort, teil] of [
+      ['refusal', () => kiText('', 'refusal'), 'beantwortet diese Frage nicht'],
+      ['401', () => alsAntwort({}, 401), 'nimmt den Schlüssel nicht an'],
+      ['429', () => alsAntwort({}, 429), 'Zu viele Anfragen'],
+      ['529', () => alsAntwort({}, 529), 'überlastet'],
+      ['kein Netz', ohneNetz, 'Keine Verbindung'],
+      ['Abbruch', bisAbbruch, 'Abgebrochen'],
+    ]) {
+      antworte = antwort;
+      const vorher = anfragen.length;
+      await sende();
+      if (was === 'Abbruch') {
+        await warteBis('Anfrage unterwegs', () => anfragen.length > vorher);
+        app.klicke('Abbrechen');
+      }
+      await warteBis(`Meldung ${was}`, () => inhalt.querySelector('.ki .fehler'));
+      const text = inhalt.querySelector('.ki .fehler').textContent;
+      gleich(`App: Verständliche Meldung der KI: ${was}`,
+        [text.includes(teil), text.includes(KI_SCHLUESSEL), hatAntwort(), anfragen.length - vorher], [true, false, false, 1]);
+    }
+
+    antworte = () => kiText('Alles gut.');
+    await sende();
+    await warteBis('Antwort der KI', hatAntwort);
+    app.sperre();
+    gleich('App: Sperren löscht die Antwort', app.text(), '');
+    await app.entsperre();
+    await warteBis('KI eingeschaltet', () => app.finde('Ausschalten'));
+    zumAssistenten();
+    gleich('App: Nach dem Entsperren sind Frage und Antwort weg', [hatAntwort(), feld().value], [false, '']);
+
+    github.datei = await schreibeSicherung(app.tresor, leereDaten(ZEIT));
+    app.klicke('Mehr');
+    const sicherung = await leseSicherung(await fangeDownload(() => app.klicke('Sicherung herunterladen')), PASSWORT);
+    await warteBis('Datum der Sicherung', () => app.text().includes('Letzte Sicherung heruntergeladen'));
+    await warteBis('Lage des Abgleichs', () => app.finde('Sicherung gilt für alle Geräte'));
+    app.klicke('Sicherung gilt für alle Geräte');
+    app.bestaetige();
+    await app.dialogZu();
+    const online = await leseSicherung(github.datei, PASSWORT);
+    gleich('App: Sicherung und Online-Stand enthalten den KI-Schlüssel nicht',
+      [sicherung, online].map((stand) => [stand.buchungen.length, JSON.stringify(stand).includes(KI_SCHLUESSEL)]),
+      [[3, false], [3, false]]);
+
+    const vorher = anfragen.length;
+    app.klicke('Ausschalten');
+    app.bestaetige();
+    await app.dialogZu();
+    const eintrag = await app.speicher.lies('ki');
+    zumAssistenten();
+    gleich('App: «Ausschalten» entfernt den Schlüssel und das Fragefeld',
+      [eintrag, feld(), anfragen.length - vorher], [null, null, 0]);
+  });
+}
+
+// ---------- Rechnungen aus Gmail ----------
+
+const GMAIL_ID = '000000000000-erfunden.apps.googleusercontent.com';
+const GMAIL_ZUGANG = 'erfundener-Google-Zugang';
+const BOESER_BETREFF = '<img src=x onerror=alert(1)>';
+const GMAIL_FREMD = [GMAIL_ZUGANG, BOESER_BETREFF, 'Muster Versand', 'Musterstrom', 'beilage.pdf'];
+
+// Was Google nach der Anmeldung an die Adresse anhängt.
+function alsRueckkehr(adresse, anders = {}) {
+  const angaben = new URL(adresse).searchParams;
+  return String(new URLSearchParams({
+    access_token: GMAIL_ZUGANG, token_type: 'Bearer', expires_in: '3599',
+    scope: angaben.get('scope'), state: angaben.get('state'), ...anders,
+  }));
+}
+
+const pdfTeil = (filename, mimeType, attachmentId) => ({ filename, mimeType, body: { size: 1000, attachmentId } });
+const testMail = (tag, von, betreff, parts) => ({
+  internalDate: String(new Date(2027, 5, tag, 12).getTime()),
+  payload: {
+    filename: '', mimeType: 'multipart/mixed', body: { size: 0 }, parts,
+    headers: [{ name: 'From', value: von }, { name: 'Subject', value: betreff }, { name: 'To', value: 'Verborgenes' }],
+  },
+});
+const TESTMAILS = {
+  'mail/1': testMail(2, 'Muster Versand', BOESER_BETREFF, [
+    { filename: '', mimeType: 'text/plain', body: { size: 5 } }, pdfTeil('beilage.pdf', 'application/pdf', 'anhang/1'),
+  ]),
+  mail2: testMail(1, 'Musterstrom', 'Rechnung Juni', [
+    { filename: '', mimeType: 'multipart/mixed', parts: [
+      { filename: '', mimeType: 'multipart/related', parts: [pdfTeil('Faktura.PDF', 'application/octet-stream', 'anhang2')] },
+    ] },
+  ]),
+};
+
+// Stellt Gmail nach: Liste, einzelne Mail und Anhang. «stelle.stoerung» ersetzt jede Antwort.
+function testGmail() {
+  const stelle = { anfragen: [], stoerung: null, anhang: '' };
+  stelle.netz = async (adresse, optionen) => {
+    const url = new URL(adresse);
+    stelle.anfragen.push({ url, ...optionen });
+    if (stelle.stoerung) return stelle.stoerung();
+    const [mail, ...anhang] = url.pathname.split('/messages')[1].split('/').slice(1).map(decodeURIComponent);
+    if (!mail) return alsAntwort({ messages: Object.keys(TESTMAILS).map((id) => ({ id })) });
+    return alsAntwort(anhang.length ? { data: stelle.anhang } : TESTMAILS[mail]);
+  };
+  return stelle;
+}
+
+async function pruefeGmail() {
+  gleich('Gmail: Client-ID wird ohne Leerzeichen angenommen', leseClientId(` ${GMAIL_ID} `), GMAIL_ID);
+  for (const falsch of ['', 'erfunden.example.com', `${GMAIL_ID}.example.com`]) {
+    await abgelehnt(`Gmail: Client-ID «${falsch}»`, () => leseClientId(falsch), EingabeFehler);
+  }
+
+  const state = neuerState();
+  const adresse = anmeldeAdresse(GMAIL_ID, 'http-erfunden/gmail.html', state);
+  const { hostname, pathname, searchParams } = new URL(adresse);
+  const { scope, ...uebrige } = Object.fromEntries(searchParams);
+  const recht = new URL(scope);
+  gleich('Gmail: Anmeldung mit genau diesen Angaben', [hostname, pathname, Object.entries(uebrige).sort()],
+    ['accounts.google.com', '/o/oauth2/v2/auth', [
+      ['client_id', GMAIL_ID], ['include_granted_scopes', 'false'], ['prompt', 'select_account'],
+      ['redirect_uri', 'http-erfunden/gmail.html'], ['response_type', 'token'], ['state', state],
+    ]]);
+  gleich('Gmail: Nur das Leserecht', recht.hostname + recht.pathname, 'www.googleapis.com/auth/gmail.readonly');
+  gleich('Gmail: Jede Anmeldung hat eine neue Zufallszahl aus 32 Bytes',
+    [/^[0-9a-f]{64}$/.test(state), state === neuerState()], [true, false]);
+  gleich('Gmail: Fünf Minuten für die Anmeldung', ANMELDEFRIST_MS, 300000);
+  gleich('Gmail: Passende Antwort', leseRueckkehr(alsRueckkehr(adresse), state), { zugang: GMAIL_ZUGANG, dauer: 3599 });
+  for (const [was, anders, art] of [
+    ['falscher state', { state: neuerState() }, 'anmeldung'],
+    ['abgelehnt', { error: 'access_denied' }, 'abgelehnt'],
+    ['Leserecht fehlt', { scope: 'openid' }, 'umfang'],
+    ['ohne Zugang', { access_token: '' }, 'anmeldung'],
+  ]) {
+    gleich(`Gmail: Antwort der Anmeldung: ${was}`,
+      await fehlerart(async () => leseRueckkehr(alsRueckkehr(adresse, anders), state)), art);
+  }
+
+  const stelle = testGmail();
+  const mails = await sucheMails(GMAIL_ZUGANG, stelle.netz);
+  gleich('Gmail: Zwei Mails, auch das verschachtelte PDF, die neuste zuerst',
+    mails.map((m) => [m.id, m.absender, m.betreff, m.anhaenge.map((a) => a.name)]),
+    [['mail/1', 'Muster Versand', BOESER_BETREFF, ['beilage.pdf']], ['mail2', 'Musterstrom', 'Rechnung Juni', ['Faktura.PDF']]]);
+  gleich('Gmail: Gemerkt würde nur eine unlesbare Kennung',
+    [mails[0].kennung === await mailKennung('mail/1'), /^[0-9a-f]{64}$/.test(mails[0].kennung)], [true, true]);
+  const [liste, einzelne] = stelle.anfragen;
+  gleich('Gmail: Suche der letzten 90 Tage, höchstens 30',
+    [liste.url.searchParams.get('q'), liste.url.searchParams.get('maxResults')],
+    ['has:attachment filename:pdf newer_than:90d (rechnung OR faktura OR invoice OR mahnung OR prämie)', '30']);
+  gleich('Gmail: Mailtexte werden nicht verlangt, Kennungen sind in der Adresse verschlüsselt geschrieben',
+    [einzelne.url.searchParams.get('format'), /data|snippet|raw/i.test(einzelne.url.searchParams.get('fields').replace('internalDate', '')),
+      einzelne.url.pathname.endsWith('/messages/mail%2F1')], ['full', false, true]);
+
+  stelle.anhang = '-_-_';
+  const datei = await ladeAnhang(GMAIL_ZUGANG, 'mail/1', mails[0].anhaenge[0], stelle.netz);
+  gleich('Gmail: Anhang in der Schreibweise für Adressen',
+    [[...new Uint8Array(await datei.arrayBuffer())], stelle.anfragen.at(-1).url.pathname.endsWith('/mail%2F1/attachments/anhang%2F1')],
+    [[251, 255, 191], true]);
+  const vorher = stelle.anfragen.length;
+  gleich('Gmail: Zu grosser Anhang wird gar nicht erst geladen',
+    [await fehlerart(() => ladeAnhang(GMAIL_ZUGANG, 'mail2', { id: 'a', groesse: 20 * 1024 * 1024 + 1 }, stelle.netz)),
+      stelle.anfragen.length - vorher], ['gross', 0]);
+
+  let gleichzeitig = 0;
+  let meiste = 0;
+  let geladen = 0;
+  const viele = await sucheMails(GMAIL_ZUGANG, async (ziel) => {
+    if (new URL(ziel).pathname.endsWith('/messages')) {
+      return alsAntwort({ messages: Array.from({ length: 35 }, (_, i) => ({ id: `m${i}` })) });
+    }
+    geladen += 1;
+    gleichzeitig += 1;
+    meiste = Math.max(meiste, gleichzeitig);
+    await warte(1);
+    gleichzeitig -= 1;
+    return alsAntwort(testMail(1, 'x'.repeat(300), 'Viele', [pdfTeil('a.pdf', 'application/pdf', 'a')]));
+  });
+  gleich('Gmail: Höchstens 30 Mails, vier Anfragen gleichzeitig, 200 Zeichen',
+    [viele.length, geladen, meiste, viele[0].absender.length], [30, 30, 4, 200]);
+
+  for (const [was, stoerung, art] of [
+    ['401', () => alsAntwort({}, 401), 'abgelaufen'], ['403', () => alsAntwort({}, 403), 'berechtigung'],
+    ['429', () => alsAntwort({}, 429), 'zuViele'], ['500', () => alsAntwort({}, 500), 'ueberlastet'],
+    ['kein Netz', ohneNetz, 'offline'], ['unlesbare Antwort', () => new Response('<html>'), 'antwort'],
+    ['nichts gefunden', () => alsAntwort({}), 'keine'],
+  ]) {
+    const fehler = await sucheMails(GMAIL_ZUGANG, async () => stoerung()).catch((f) => f);
+    gleich(`Gmail: Verständliche Meldung ohne Zugang: ${was}`,
+      [fehler.art, Boolean(fehler.message), String(fehler.message).includes(GMAIL_ZUGANG)], [art, true, false]);
+  }
+
+  // Auf zwei Geräten gemerkt.
+  const { a, b } = zweiGeraete();
+  merkeMail(a, mails[0].kennung, 'uebernommen', um('10:00'));
+  merkeMail(b, mails[1].kennung, 'ausgeblendet', um('11:00'));
+  gleich('Gmail: Der Abgleich bringt beide Vermerke auf beide Geräte',
+    [[a, b], [b, a]].map(([x, y]) => fuehreZusammen(x, y).daten.mails.map((m) => m.zustand).sort()),
+    [['ausgeblendet', 'uebernommen'], ['ausgeblendet', 'uebernommen']]);
+  const { mails: ohne, ...ohneMails } = leereDaten(ZEIT);
+  gleich('Gmail: Ein Bestand der Version 5 ohne Vermerke öffnet sich', pruefeDaten(ohneMails).mails, []);
+}
+
+async function pruefeAppMitGmail() {
+  const github = neuesTestGithub();
+  const stelle = testGmail();
+  const { anfragen } = stelle;
+  const netzGithub = github.netz;
+  github.netz = async (adresse, optionen) => (
+    new URL(adresse).hostname === 'gmail.googleapis.com' ? stelle.netz(adresse, optionen) : netzGithub(adresse, optionen)
+  );
+  const geoeffnet = [];
+  let fenster = {};
+  const { open } = window;
+  window.open = (adresse) => { geoeffnet.push(adresse); return fenster; };
+  const kanal = new BroadcastChannel(KANAL);
+  const kehreZurueck = (anders) => kanal.postMessage({ art: 'rueckkehr', text: alsRueckkehr(geoeffnet.at(-1), anders) });
+  const daten = leereDaten(ZEIT);
+  const uhr = () => new Date(2027, 5, 10, 10, 0);
+  try {
+    await mitApp(github, { daten, zugang: testZugang(true), basis: daten, uhr }, async (app) => {
+      const { dialog, inhalt } = app;
+      const bestand = async () => entschluessle(app.tresor, await app.speicher.lies());
+      const karten = () => [...inhalt.querySelectorAll('.gmail li')];
+      const druecke = (karte, text) => [...karte.querySelectorAll('button')].find((k) => k.textContent === text).click();
+      const meldung = async (was) => {
+        await warteBis(`Meldung ${was}`, () => inhalt.querySelector('.gmail .fehler'));
+        return inhalt.querySelector('.gmail .fehler').textContent;
+      };
+      const zeigtMails = (anzahl) => warteBis(`${anzahl} Mails`, () => (
+        !app.finde('Suche abbrechen') && karten().length === anzahl
+      ));
+
+      app.klicke('Rechnungen');
+      gleich('App: Ohne Client-ID kein Knopf und keine Verbindung',
+        [app.finde('Aus Gmail'), geoeffnet.length, anfragen.length], [undefined, 0, 0]);
+      app.klicke('Mehr');
+      app.klicke('Gmail einrichten');
+      const rueckkehr = new URL('gmail.html', document.baseURI).href;
+      gleich('App: Die Weiterleitungsadresse steht zum Kopieren da', dialog.textContent.includes(rueckkehr), true);
+      app.bestaetige('erfunden.example.com');
+      await warteBis('Meldung im Dialog', () => dialog.querySelector('.fehler')?.textContent);
+      gleich('App: Client-ID mit falschem Ende wird abgelehnt',
+        [dialog.open, await app.speicher.lies('gmail')], [true, null]);
+      app.bestaetige(GMAIL_ID);
+      await app.dialogZu();
+      gleich('App: Die Client-ID liegt verschlüsselt da',
+        await entschluessle(app.tresor, await app.speicher.lies('gmail')), { clientId: GMAIL_ID });
+
+      app.klicke('Rechnungen');
+      fenster = null;
+      app.klicke('Aus Gmail');
+      gleich('App: Gesperrtes Fenster wird gemeldet', (await meldung('Fenster')).includes('Anmeldefenster gesperrt'), true);
+      fenster = {};
+      app.klicke('Aus Gmail');
+      const angaben = new URL(geoeffnet.at(-1)).searchParams;
+      gleich('App: Das Fenster geht im Klick auf, mit Client-ID und Weiterleitungsadresse',
+        [geoeffnet.length, angaben.get('client_id'), angaben.get('redirect_uri')], [2, GMAIL_ID, rueckkehr]);
+      kehreZurueck({ state: neuerState() });
+      const falsch = await meldung('falscher state');
+      kehreZurueck();
+      await warte(200);
+      gleich('App: Falscher state wird abgelehnt, danach gilt auch der richtige nicht mehr',
+        [falsch.includes('gehört nicht zu dieser Suche'), karten().length, anfragen.length], [true, 0, 0]);
+      app.klicke('Aus Gmail');
+      kehreZurueck({ error: 'access_denied' });
+      gleich('App: Abgelehnte Anmeldung', [(await meldung('abgelehnt')).includes('abgelehnt'), anfragen.length], [true, 0]);
+
+      app.klicke('Aus Gmail');
+      kehreZurueck();
+      await zeigtMails(2);
+      kehreZurueck();
+      await warte(200);
+      gleich('App: Beide Mails stehen da, kein Anhang geladen, dieselbe Antwort gilt kein zweites Mal',
+        [karten().length, anfragen.length, anfragen.some((a) => a.url.pathname.includes('/attachments/'))], [2, 3, false]);
+      gleich('App: Absender, Betreff und Datum sind nur Text, andere Kopfzeilen fehlen',
+        [...['Muster Versand', BOESER_BETREFF, '02.06.2027', 'Verborgenes'].map((teil) => app.text().includes(teil)),
+          inhalt.querySelectorAll('img').length], [true, true, true, false, 0]);
+
+      const rahmen = inhalt.parentElement;
+      rahmen.hidden = false;
+      rahmen.style.width = '375px';
+      const schmal = [inhalt.scrollWidth <= inhalt.clientWidth];
+      app.klicke('Mehr');
+      schmal.push(inhalt.scrollWidth <= inhalt.clientWidth);
+      rahmen.hidden = true;
+      app.klicke('Rechnungen');
+      gleich('App: Gmail bei 375 Pixeln, nichts läuft hinaus', schmal, [true, true]);
+
+      // 401 am Schluss: Danach ist der Zugang vergessen.
+      for (const [was, stoerung, teil] of [
+        ['403', () => alsAntwort({}, 403), 'Gmail API'], ['429', () => alsAntwort({}, 429), 'Zu viele Anfragen'],
+        ['kein Netz', ohneNetz, 'Keine Verbindung'], ['nichts gefunden', () => alsAntwort({}), 'Keine Mails'],
+        ['401', () => alsAntwort({}, 401), 'abgelaufen'],
+      ]) {
+        stelle.stoerung = stoerung;
+        app.klicke('Aus Gmail');
+        const text = await meldung(was);
+        gleich(`App: Verständliche Meldung von Gmail: ${was}`, [text.includes(teil), text.includes(GMAIL_ZUGANG)], [true, false]);
+      }
+      stelle.stoerung = null;
+      const fensterVorher = geoeffnet.length;
+      app.klicke('Aus Gmail');
+      gleich('App: Nach 401 braucht es eine neue Anmeldung', geoeffnet.length - fensterVorher, 1);
+      kehreZurueck();
+      await zeigtMails(2);
+
+      druecke(karten()[1], 'Ausblenden');
+      await zeigtMails(1);
+      app.klicke('Aus Gmail');
+      await zeigtMails(1);
+      gleich('App: Ausgeblendete Mail bleibt auch bei der nächsten Suche weg',
+        [app.text().includes('Musterstrom'), (await bestand()).mails.map((m) => [m.id, m.zustand])],
+        [false, [[await mailKennung('mail2'), 'ausgeblendet']]]);
+
+      github.datei = await schreibeSicherung(app.tresor, leereDaten(ZEIT));
+      app.klicke('Mehr');
+      const sicherung = await leseSicherung(await fangeDownload(() => app.klicke('Sicherung herunterladen')), PASSWORT);
+      await warteBis('Datum der Sicherung', () => app.text().includes('Letzte Sicherung heruntergeladen'));
+      await warteBis('Lage des Abgleichs', () => app.finde('Sicherung gilt für alle Geräte'));
+      app.klicke('Sicherung gilt für alle Geräte');
+      app.bestaetige();
+      await app.dialogZu();
+      const online = await leseSicherung(github.datei, PASSWORT);
+      const eintraege = [await bestand(), await app.zugang(),
+        await entschluessle(app.tresor, await app.speicher.lies('gmail'))];
+      gleich('App: Zugang, Absender und Betreff stehen weder im Browser noch in Sicherung oder Abgleich',
+        [sicherung, online, ...eintraege].map((stand) => GMAIL_FREMD.filter((teil) => JSON.stringify(stand).includes(teil))),
+        [[], [], [], [], []]);
+      gleich('App: Der Vermerk geht mit, die Client-ID nicht',
+        [sicherung, online].map((stand) => [stand.mails.length, JSON.stringify(stand).includes(GMAIL_ID)]),
+        [[1, false], [1, false]]);
+
+      const vorSperre = [geoeffnet.length, anfragen.length];
+      app.sperre();
+      await app.entsperre();
+      app.klicke('Rechnungen');
+      await warteBis('Knopf für Gmail', () => app.finde('Aus Gmail'));
+      const nachSperre = karten().length;
+      app.klicke('Aus Gmail');
+      gleich('App: Sperren vergisst Mails und Zugang, ohne Verbindung',
+        [nachSperre, geoeffnet.length - vorSperre[0], anfragen.length - vorSperre[1]], [0, 1, 0]);
+      kehreZurueck();
+      await zeigtMails(1);
+
+      const lies = async (titel) => {
+        druecke(karten()[0], 'PDF einlesen');
+        await warteBis(titel, () => dialog.open && dialog.textContent.includes(titel));
+      };
+      stelle.anhang = btoa('%PDF-1.7 kaputt');
+      await lies('Nicht eingelesen');
+      gleich('App: Unlesbares PDF, «Von Hand erfassen» steht bereit', Boolean(app.finde('Von Hand erfassen')), true);
+      app.klicke('Abbrechen');
+      await app.dialogZu();
+
+      const pdf = await beispielPdf();
+      if (pdf) {
+        let zeichen = '';
+        for (const byte of new Uint8Array(await pdf.arrayBuffer())) zeichen += String.fromCharCode(byte);
+        stelle.anhang = btoa(zeichen).replaceAll('+', '-').replaceAll('/', '_');
+        const vorher = anfragen.length;
+        await lies('Rechnung prüfen und speichern');
+        const stand = await bestand();
+        gleich('App: Genau ein Anhang geladen, Formular ausgefüllt, noch nichts gespeichert',
+          [anfragen.slice(vorher).map((a) => a.url.pathname.includes('/attachments/')),
+            [...dialog.querySelectorAll('input')].some((feld) => feld.value === '240.50'),
+            stand.rechnungen.length, stand.mails.length, app.text().includes('schon übernommen')],
+          [[true], true, 0, 1, false]);
+        dialog.querySelector('input[type="date"]').value = '2027-07-01';
+        app.bestaetige();
+        await warteBis('Rechnung gespeichert', () => dialog.open && dialog.textContent.includes('Rechnung gespeichert'));
+        app.klicke('Fertig');
+        await app.dialogZu();
+        const danach = await bestand();
+        const kennung = await mailKennung('mail/1');
+        const zweites = fuehreZusammen(leereDaten(ZEIT), danach).daten;
+        gleich('App: Nach dem Speichern «schon übernommen», auch auf dem zweiten Gerät',
+          [app.text().includes('schon übernommen'),
+            ...[danach, zweites].map((d) => [d.rechnungen.length, d.mails.find((m) => m.id === kennung)?.zustand])],
+          [true, [1, 'uebernommen'], [1, 'uebernommen']]);
+        gleich('App: Absender, Betreff und Dateiname stehen nicht im Bestand',
+          GMAIL_FREMD.filter((teil) => JSON.stringify(danach).includes(teil)), []);
+      } else {
+        zeile('App: PDF aus Gmail einlesen', false, 'eingelesen', 'nur am Computer mit Start.bat geprüft');
+      }
+
+      gleich('App: Alle Anfragen nur lesend, der Zugang nur in seiner Kopfzeile',
+        anfragen.filter((a) => a.method !== 'GET' || a.body !== undefined || a.url.href.includes(GMAIL_ZUGANG)
+          || a.url.hostname !== 'gmail.googleapis.com' || a.headers.Authorization !== `Bearer ${GMAIL_ZUGANG}`).length, 0);
+      const amSchluss = anfragen.length;
+      app.klicke('Abmelden');
+      gleich('App: «Abmelden» leert die Liste ohne Verbindung', [karten().length, anfragen.length - amSchluss], [0, 0]);
+      app.klicke('Mehr');
+      app.klicke('Entfernen');
+      app.bestaetige();
+      await app.dialogZu();
+      app.klicke('Rechnungen');
+      gleich('App: «Entfernen» löscht die Client-ID und den Knopf',
+        [await app.speicher.lies('gmail'), Boolean(app.finde('Aus Gmail'))], [null, false]);
+    });
+  } finally {
+    window.open = open;
+    kanal.close();
+  }
+}
+
+// Oktober 5000/3000, November nichts, Dezember bis zum 30. 5000/1000, dazu eine Umbuchung.
+function statistikBestand() {
+  const daten = leereDaten(ZEIT);
+  const buche = (art, kategorie, haendler, betrag, datum) => speichereBuchung(daten, {
+    art, betrag, haendler, kategorie, datum, notiz: '',
+  }, null, werk);
+  buche('einnahme', 'Einkommen', 'Firma Muster', '5000', '2026-10-25');
+  buche('ausgabe', 'Wohnen', 'Verwaltung', '2000', '2026-10-01');
+  buche('ausgabe', 'Lebensmittel', 'Laden', '1000', '2026-10-05');
+  buche('einnahme', 'Einkommen', 'Firma Muster', '5000', '2026-12-25');
+  buche('ausgabe', 'Lebensmittel', 'laden', '1000', '2026-12-05');
+  buche('ausgabe', 'Umbuchungen', 'Sparkonto', '700', '2026-12-06');
+  return daten;
+}
+
+function pruefeStatistik() {
+  const daten = statistikBestand();
+  const s = statistik(daten, '2026-12', 12, HEUTE);
+  gleich('Statistik: Beginnt mit der ersten Buchung, leere Monate bleiben stehen',
+    s.monate.map((m) => [m.monat, m.einnahmen, m.ausgaben, m.uebrig, m.laeuft]),
+    [['2026-10', 500000, 300000, 200000, false], ['2026-11', 0, 0, 0, false], ['2026-12', 500000, 100000, 400000, true]]);
+  gleich('Statistik: Summen ohne Umbuchung', [s.einnahmen, s.ausgaben, s.uebrig], [1000000, 400000, 600000]);
+  gleich('Statistik: Durchschnitt ohne den laufenden Monat', s.schnitt, 150000);
+  gleich('Statistik: Kategorien mit Verlauf', s.kategorien.map((k) => [k.name, k.betrag, k.jeMonat]),
+    [['Lebensmittel', 200000, [100000, 0, 100000]], ['Wohnen', 200000, [200000, 0, 0]]]);
+  gleich('Statistik: Händler ohne Rücksicht auf Grossschreibung', s.haendler.map((h) => h.betrag), [200000, 200000]);
+  gleich('Statistik: Ein Monat, die Zukunft und ein leerer Bestand',
+    [statistik(daten, '2026-10', 1, HEUTE).ausgaben, statistik(daten, '2027-03', 2, HEUTE).monate,
+      statistik(leereDaten(ZEIT), '2026-12', 12, HEUTE).monate], [300000, [], []]);
+}
+
+async function pruefeAppMitStatistik() {
+  const daten = statistikBestand();
+  const boese = '<img src=x onerror=alert(1)>';
+  speichereBuchung(daten, {
+    art: 'ausgabe', betrag: '3000', haendler: boese, kategorie: 'Freizeit', datum: '2026-10-07', notiz: '',
+  }, null, werk);
+  await mitApp(neuesTestGithub(), {
+    daten, zugang: testZugang(true), basis: daten, uhr: () => new Date(2026, 11, 30, 12, 0),
+  }, async (app) => {
+    const { inhalt } = app;
+    const vorher = String((await app.speicher.lies()).iv);
+    app.klicke('Übersicht');
+    app.klicke('Statistik');
+    const [grosse, kleine] = [...inhalt.querySelectorAll('.saeulen')];
+    gleich('App: Statistik zeigt drei Monate mit zwei Säulen, Höhen im Verhältnis',
+      [grosse.querySelectorAll('.saeulenmonat').length, [...grosse.querySelectorAll('.saeule')].map((x) => Math.round(parseFloat(x.style.height))),
+        [...grosse.querySelectorAll('.skala')].map((x) => x.textContent)],
+      [3, [83, 100, 0, 0, 83, 17], ['6’000', '3’000', '0']]);
+    grosse.querySelector('.saeulenmonat').click();
+    gleich('App: Antippen zeigt die Zahlen des Monats', inhalt.querySelector('.ablesen').textContent,
+      'Oktober 2026: Einnahmen CHF 5’000.00, Ausgaben CHF 6’000.00, übrig CHF −1’000.00');
+    gleich('App: Verlauf nur einer Kategorie', kleine.querySelectorAll('.saeule').length, 3);
+    const feld = inhalt.querySelector('select');
+    feld.value = 'Wohnen';
+    feld.dispatchEvent(new Event('change'));
+    gleich('App: Andere Kategorie wählen', [inhalt.querySelector('select').value,
+      [...inhalt.querySelectorAll('.ablesen')][1].textContent], ['Wohnen', 'Dezember 2026 (läuft noch): CHF 0.00']);
+    gleich('App: Händlername ist in der Statistik nur Text', [app.text().includes(boese), inhalt.querySelectorAll('img').length], [true, 0]);
+    const rahmen = inhalt.parentElement;
+    rahmen.hidden = false;
+    rahmen.style.width = '375px';
+    inhalt.querySelector('details').open = true;
+    await warteBis('Tabelle', () => inhalt.querySelector('.tabelle'));
+    gleich('App: Statistik bei 375 Pixeln, nichts läuft hinaus',
+      [inhalt.scrollWidth <= inhalt.clientWidth, inhalt.querySelectorAll('.tabelle tbody tr').length], [true, 3]);
+    rahmen.hidden = true;
+    app.klicke('6 Monate');
+    app.klicke('Jahr 2026');
+    gleich('App: Statistik ansehen speichert nichts', String((await app.speicher.lies()).iv), vorher);
+    app.klicke('Monat');
+    gleich('App: Zurück zur Monatsübersicht', app.text().includes('Letzte Buchungen'), true);
+  });
+}
+
 async function pruefeAlles() {
   const gesamt = document.getElementById('gesamt');
   gesamt.textContent = 'Prüfung läuft …';
   for (const pruefung of [
-    pruefeUeberschuss, pruefeBudget, pruefeAuswertung, pruefeFaelligkeit, pruefeBetraege,
+    pruefeUeberschuss, pruefeKategorien, pruefeBudget, pruefeAuswertung, pruefeFaelligkeit, pruefeBetraege,
     pruefeWiederholung, pruefeLoeschenInReihe, pruefeBeendeteReihe, pruefeKalenderende,
     pruefeVorschau, pruefeDatenbestand, pruefeSicherungsablauf, pruefeWarteschlange, pruefeTresor,
     pruefeWiederherstellung, pruefeMaengel, pruefeZusammenfuehren, pruefeAbgleich,
@@ -1913,7 +3045,10 @@ async function pruefeAlles() {
     pruefeAppMitPause, pruefeAppMitKonflikt, pruefeAuszugLesen, pruefeAuszugUebernehmen,
     pruefeAuszugErkennen, pruefeAuszugAbgleich, pruefeAuszugZuruecknehmen, pruefeAppMitAuszug,
     pruefeAssistentVergleich, pruefeAssistentRegelmaessig, pruefeAssistentZuordnen,
-    pruefeAppMitAssistent, pruefeAppMitVielenUndOhneBuchungen,
+    pruefeEinmalZuordnen, pruefeEinmalZuordnenRand, pruefeVersionDrei, pruefeBestaetigen, pruefeVieleRegeln,
+    pruefeAppMitAssistent, pruefeAppMitHaken, pruefeAppMitVielenUndOhneBuchungen,
+    pruefeQrRechnung, pruefeErinnern, pruefeAppMitRechnungen, pruefeKi, pruefeAppMitKi,
+    pruefeGmail, pruefeAppMitGmail, pruefeStatistik, pruefeAppMitStatistik,
   ]) {
     try {
       await pruefung();

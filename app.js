@@ -1,13 +1,14 @@
-// Zahlzeit-Fassung 5
+// Zahlzeit-Fassung 8
 // Anzeige, Eingaben und Sperren von Zahlzeit.
 // Eingaben des Benutzers gelangen nur als Text auf die Seite, siehe «el».
 
 import {
-  ANFANG, AUSGABEKATEGORIEN, EingabeFehler, KATEGORIEN, UMBUCHUNG, WIEDERHOLUNGEN,
+  ANFANG, EingabeFehler, FESTE_KATEGORIEN, OHNE_ZUORDNUNG, UMBUCHUNG, VORLAUF_HOECHSTENS, WIEDERHOLUNGEN,
+  erinnerungen, leseBetrag, setzeVorlaufzeit, vorlaufzeit, kategorienVon, loescheKategorie, speichereKategorie, zaehleKategorie,
   aktive, auswertung, betragFuerEingabe, bezahleRechnung, bezahlteRechnungen, budgetStand,
-  buchungenImMonat, finde, folgeZustand, formatBetrag, formatDatum, formatMonat, hebeAn,
+  buchungenImMonat, finde, folgeZustand, formatAnteil, formatBetrag, formatDatum, formatMonat, hebeAn,
   istUeberfaellig, leereDaten, loescheBuchung, loescheBudget, loescheRechnung, monatVon,
-  monatsStand, nimmZahlungZurueck, plusMonate, pruefeDaten, speichereBuchung, speichereBudget,
+  merkeMail, monatsStand, nimmZahlungZurueck,plusMonate, pruefeDaten, speichereBuchung, speichereBudget,
   speichereRechnung, sucheBuchungen, uebernehmeVormonat, ueberfaellige, verpflichtungen,
   zeitNach,
 } from './rechnen.js';
@@ -18,21 +19,36 @@ import {
 import { KonfliktFehler, ZugangFehler, neueWarteschlange, neuerSpeicher } from './speicher.js';
 import { gemeinsam, gleicherBestand } from './zusammenfuehren.js';
 import {
-  NEU, WEGLASSEN, findeWiederkehrende, leseAuszug, letzterAuszug, loescheZuordnung, neueWahl,
-  nimmAuszugZurueck, ohneEndnummern, schluesselVon, uebernehmeAuszug,
+  NEU, WEGLASSEN, findeWiederkehrende, haendlerVon, istKettenregel, leseAuszug, letzterAuszug,
+  loescheZuordnung, neueRegeln, neueWahl, nimmAuszugZurueck, uebernehmeAuszug,
 } from './auszug.js';
 import {
-  ZIELKATEGORIEN, findeRegelmaessige, nichtZugeordnete, ordneUm, pruefeUmordnen, vergleiche, verlauf,
+  baueKalenderdatei, deuteFund, doppeltText, findeDoppelte, formatKontoangabe, terminTag,
+} from './qrrechnung.js';
+import { liesRechnung } from './einlesen.js';
+import {
+  bestaetige, erwarteteZahlungen, findeRegelmaessige, nichtZugeordnete, ordneUm, ordneZu,
+  pruefeUmordnen, regelnFuer, statistik, uebernehmeVorschlaege, vergleiche, verlauf, zielkategorien,
 } from './assistent.js';
 import {
   AbgleichFehler, gleicheAb, leseZugang, neuesGithub, oeffneOnline, waehleStand,
 } from './abgleich.js';
+import {
+  FRAGE_HOECHSTENS, KI_FRIST_MS, KiFehler, ZU_LANGE, frageKi, leseKiSchluessel, stelleFrageZusammen,
+  vorschauTeile,
+} from './ki.js';
+import {
+  ANMELDEFRIST_MS, GmailFehler, KANAL, anmeldeAdresse, ladeAnhang, leseClientId, leseRueckkehr,
+  neuerState, sucheMails,
+} from './gmail.js';
 
 const SPERRE_NACH_MS = 5 * 60 * 1000;
 const ABGLEICH_NACH_MS = 3000;
 // Antwortet GitHub so lange nicht, darf ein neuer Abgleich den alten ablösen.
 const ABGLEICH_HAENGT_MS = 60 * 1000;
 const AM_COMPUTER = window.location.hostname === '127.0.0.1';
+// Vom Home-Bildschirm gestartet: Dort kommt die Anmeldung bei Google nicht zur App zurück.
+const INSTALLIERT = navigator.standalone === true || window.matchMedia('(display-mode: standalone)').matches;
 const BEREICHE = {
   uebersicht: ['Übersicht', zeichneUebersicht],
   rechnungen: ['Rechnungen', zeichneRechnungen],
@@ -41,7 +57,11 @@ const BEREICHE = {
   mehr: ['Mehr', zeichneMehr],
 };
 
-// Speicher und Netz ersetzt nur die Prüfseite, siehe «richtePruefungEin».
+const DRINGENDE_HOECHSTENS = 5;
+
+// Speicher, Netz und Uhr ersetzt nur die Prüfseite, siehe «richtePruefungEin».
+const ECHTE_UHR = () => new Date();
+let uhr = ECHTE_UHR;
 let speicher = neuerSpeicher('zahlzeit');
 let netz = (adresse, optionen) => fetch(adresse, optionen);
 let gestartet = false;
@@ -58,19 +78,41 @@ function leereZustand() {
     abbruch: null, seit: 0, um: null, abgleichFehler: null, hinweise: [],
     bereich: 'uebersicht', monat: monatVon(heute()), tag: null,
     filter: 'offen', ansicht: 'liste', zeitraum: 'monat', gruppe: 'kategorie', suche: '',
+    uebersicht: 'monat', statistikMonate: '12', statistikKategorie: '',
     // Kontoauszug in der Vorschau und was beim letzten Übernehmen herauskam.
     einlesen: null, ergebnis: null,
+    // Im Assistenten Gewähltes je Händler, damit es beim Neuzeichnen stehen bleibt.
+    wahlen: new Map(),
+    // Frage an die KI samt Antwort, nur im Speicher. Der Schlüssel wird erst beim Senden gelesen.
+    kiEin: false, ki: leereKi(),
+    // Die Client-ID ist beim Klick schon da, sonst sperrt der Browser das Anmeldefenster.
+    gmailId: null, gmail: leeresGmail(),
   });
+}
+
+// Der Zugang von Google und die gefundenen Mails stehen nur hier, sie werden nie gespeichert.
+function leeresGmail() {
+  return { zugang: null, bis: 0, anmeldung: null, abbruch: null, mails: null, fehler: null };
+}
+
+function leereKi() {
+  return { text: '', abbruch: null, antwort: null, fehler: null };
 }
 
 // ---------- Bausteine ----------
 
 const hole = (id) => document.getElementById(id);
 
+const zwei = (zahl) => String(zahl).padStart(2, '0');
+
 function heute() {
-  const jetzt = new Date();
-  const zwei = (zahl) => String(zahl).padStart(2, '0');
+  const jetzt = uhr();
   return `${jetzt.getFullYear()}-${zwei(jetzt.getMonth() + 1)}-${zwei(jetzt.getDate())}`;
+}
+
+function uhrzeit() {
+  const jetzt = uhr();
+  return `${zwei(jetzt.getHours())}:${zwei(jetzt.getMinutes())}`;
 }
 
 // Baut ein Element. Texte werden als Textknoten angehängt, nie als HTML gelesen.
@@ -113,7 +155,55 @@ function auswahl(paare, gewaehlt) {
   return feld;
 }
 
-const alsPaare = (texte) => texte.map((text) => [text, text]);
+// Die Prüfseite zeichnet einzelne Teile ohne geöffneten Bestand.
+const kategorienJetzt = () => kategorienVon(zustand.daten ?? { kategorien: [] });
+const kategorieName = (id) => kategorienJetzt().name(id);
+const alsPaare = (ids) => {
+  const { name } = kategorienJetzt();
+  return ids.map((id) => [id, name(id)]);
+};
+
+const NEUE_KATEGORIE = 'neue kategorie';
+
+// Auswahl einer Kategorie. Zuunterst lässt sich eine neue anlegen, sie ist danach gleich gewählt.
+function kategorieAuswahl(ids, gewaehlt, davor = [], danach = []) {
+  const feld = auswahl([...davor, ...alsPaare(ids), ...danach, [NEUE_KATEGORIE, 'Neue Kategorie …']], gewaehlt);
+  let vorher = gewaehlt;
+  feld.addEventListener('change', (ereignis) => {
+    if (feld.value !== NEUE_KATEGORIE) {
+      vorher = feld.value;
+      return;
+    }
+    ereignis.stopImmediatePropagation();
+    feld.value = vorher;
+    versuche(async () => {
+      const id = await frageNeueKategorie();
+      if (!id || !zustand.tresor) return;
+      feld.lastElementChild.before(el('option', { value: id }, kategorieName(id)));
+      feld.value = id;
+      feld.dispatchEvent(new Event('change'));
+      // Das Speichern hat die Seite neu gezeichnet, ausser das Feld steht in einem Dialog.
+      if (!feld.isConnected) zeichne();
+    });
+  });
+  return feld;
+}
+
+// Ein Dialog kann schon offen sein, darum fragt hier der Browser. Ergibt die Kennung oder null.
+async function frageNeueKategorie() {
+  const text = 'Name der neuen Kategorie, höchstens 40 Zeichen';
+  let name = window.prompt(text, '');
+  while (name !== null) {
+    try {
+      const gewuenscht = name;
+      return await aendere((daten, werk) => speichereKategorie(daten, gewuenscht, null, werk));
+    } catch (fehler) {
+      if (!(fehler instanceof EingabeFehler)) throw fehler;
+      name = window.prompt(`${fehler.message}\n${text}`, name);
+    }
+  }
+  return null;
+}
 
 function beschriftet(text, feld, hinweis) {
   return el('label', {}, text, feld, hinweis ? el('span', { klasse: 'leise' }, hinweis) : null);
@@ -156,7 +246,7 @@ function melde(text) {
 }
 
 function fehlertext(fehler) {
-  if ([EingabeFehler, TresorFehler, AbgleichFehler, ZugangFehler].some((art) => fehler instanceof art)) {
+  if ([EingabeFehler, TresorFehler, AbgleichFehler, ZugangFehler, KiFehler].some((art) => fehler instanceof art)) {
     return fehler.message;
   }
   if (fehler instanceof KonfliktFehler) {
@@ -197,10 +287,11 @@ function schliesseDialog() {
 // «beiKonflikt» passt sie an den neuen Stand an. «fest»: Esc schliesst den Dialog nicht,
 // und die Schaltflächen bleiben beim Scrollen sichtbar.
 // Solange «beiOk» läuft, lässt sich der Dialog nicht schliessen: Ein Abbrechen käme zu spät.
+// «abbrechen» beschriftet die zweite Schaltfläche, null lässt sie weg.
 // Auch von der Prüfseite benutzt.
 export function zeigeDialog({
   titel, inhalt, ok = 'Speichern', gefahr = false, loeschen = null, neu = false, fest = false,
-  beiKonflikt = () => {}, beiOk,
+  abbrechen = 'Abbrechen', beiKonflikt = () => {}, beiOk,
 }) {
   const dialog = hole('dialog');
   let ladung = warteschlange.ladung();
@@ -208,7 +299,7 @@ export function zeigeDialog({
   const okKnopf = el('button', { type: 'submit', klasse: gefahr ? 'gefahr' : 'haupt' }, ok);
   const knoepfe = el('div', { klasse: 'knoepfe' },
     okKnopf,
-    knopf('Abbrechen', schliesseDialog),
+    abbrechen ? knopf(abbrechen, schliesseDialog) : null,
     loeschen ? knopf('Löschen', () => {
       if (ladung === warteschlange.ladung()) {
         loeschen();
@@ -572,7 +663,15 @@ function frageVerbinden(zugang, text) {
         const [neuerZugang, basis] = [{ ...zugang, pause: false }, gemeinsam(online)];
         const paket = await verschluessle(tresor, entwurf);
         const zugangsPaket = await verschluessle(tresor, neuerZugang);
-        const weitere = { zugang: zugangsPaket, basis: await verschluessle(tresor, basis) };
+        // Der Schlüssel für die KI und die Client-ID bleiben auf diesem Gerät und gelten neu mit
+        // dem anderen Passwort.
+        const kiSchluessel = await liesKiSchluessel(alter).catch(() => null);
+        const clientId = await liesClientId(alter).catch(() => null);
+        const weitere = {
+          zugang: zugangsPaket, basis: await verschluessle(tresor, basis),
+          ki: kiSchluessel ? await verschluessle(tresor, { schluessel: kiSchluessel }) : null,
+          gmail: clientId ? await verschluessle(tresor, { clientId }) : null,
+        };
         try {
           await speicher.schreibe(paket, iv, weitere, zugangIv);
         } catch (fehler) {
@@ -705,10 +804,404 @@ function zeichneAbgleich() {
   ].filter(Boolean);
 }
 
+// ---------- Fragen an die KI ----------
+
+async function liesKiSchluessel(tresor) {
+  const paket = await speicher.lies('ki');
+  return paket ? (await entschluessle(tresor, paket)).schluessel : null;
+}
+
+async function ladeKi(tresor) {
+  const schluessel = await liesKiSchluessel(tresor).catch(() => null);
+  if (zustand.tresor !== tresor) return;
+  zustand.kiEin = Boolean(schluessel);
+  zeigeKi();
+}
+
+// Zeichnet nur diesen Abschnitt neu, damit Aufgeklapptes darüber offen bleibt.
+function zeigeKi() {
+  document.querySelector('.ki')?.replaceWith(
+    zustand.bereich === 'mehr' ? zeichneKiEinstellung() : zeichneKiFrage(),
+  );
+}
+
+// Der Schlüssel ist ein eigener verschlüsselter Eintrag, nie Teil der Daten. Null löscht ihn.
+async function merkeKi(schluessel) {
+  const { tresor } = zustand;
+  await warteschlange.reihe(async () => {
+    await pruefeGespeichertenStand();
+    await speicher.schreibe(null, zustand.iv, {
+      ki: schluessel ? await verschluessle(tresor, { schluessel }) : null,
+    });
+  });
+  if (zustand.tresor !== tresor) return;
+  zustand.ki.abbruch?.abort();
+  Object.assign(zustand, { kiEin: Boolean(schluessel), ki: leereKi() });
+  zeigeKi();
+}
+
+function richteKiEin() {
+  const verstanden = el('input', { type: 'checkbox', autocomplete: 'off' });
+  const schluessel = el('input', { type: 'password', autocomplete: 'off' });
+  zeigeDialog({
+    titel: 'Fragen an die KI einrichten',
+    ok: 'Einschalten',
+    inhalt: [
+      el('p', {}, 'Mit jeder Frage gehen Summen aus Zahlzeit an die Firma Anthropic in den USA: Einnahmen, '
+        + 'Ausgaben je Kategorie samt deren Namen, Budgets und die Jahressumme des Wiederkehrenden. Einzelne '
+        + 'Buchungen, Händler und Notizen gehen nie mit.'),
+      el('p', {}, 'Anthropic bewahrt sie bei diesem Modell in der Regel 30 Tage auf.'),
+      el('p', {}, 'Jede Frage kostet und wird über dein eigenes Anthropic-Konto verrechnet. Empfehlung: in '
+        + 'der Anthropic Console ein tiefes Ausgabenlimit setzen.'),
+      beschriftet('Das ist mir klar', verstanden),
+      beschriftet('Schlüssel von Anthropic', schluessel, 'Bleibt verschlüsselt auf diesem Gerät. Ob er '
+        + 'stimmt, zeigt sich bei der ersten Frage.'),
+    ],
+    beiOk: async () => {
+      if (!verstanden.checked) throw new EingabeFehler('Bitte zuerst «Das ist mir klar» ankreuzen.');
+      await merkeKi(leseKiSchluessel(schluessel.value));
+      melde('Die Fragen an die KI sind eingeschaltet.');
+    },
+  });
+}
+
+function frageKiAusschalten() {
+  frage('Fragen an die KI ausschalten?',
+    'Der Schlüssel wird auf diesem Gerät gelöscht. Bei Anthropic bleibt er gültig, bis du ihn dort löschst.',
+    'Ausschalten',
+    async () => {
+      await merkeKi(null);
+      melde('Die Fragen an die KI sind ausgeschaltet.');
+    });
+}
+
+// Zeigt den ganzen Inhalt der Anfrage. Erst «Senden» schickt genau diesen ab.
+function zeigeFrageVorschau() {
+  const koerper = stelleFrageZusammen(zustand.daten, zustand.monat, heute(), zustand.ki.text);
+  zeigeDialog({
+    titel: 'Das wird gesendet',
+    ok: 'Senden',
+    fest: true,
+    inhalt: [
+      leer('An Anthropic in den USA, wörtlich und vollständig. Dazu kommt nur dein Schlüssel zur Anmeldung.'),
+      ...vorschauTeile(koerper).flatMap(([titel, text]) => [
+        el('h3', {}, titel), el('p', { klasse: 'notiz' }, text),
+      ]),
+    ],
+    // Ohne zu warten: Der Dialog schliesst sich, «Abbrechen» steht danach auf der Seite.
+    beiOk: () => { sendeFrage(koerper); },
+  });
+}
+
+async function sendeFrage(koerper) {
+  if (zustand.ki.abbruch) return;
+  const { tresor } = zustand;
+  const abbruch = new AbortController();
+  const frist = setTimeout(() => abbruch.abort(ZU_LANGE), KI_FRIST_MS);
+  // Nach dem Sperren oder Ausschalten gibt es diese Frage nicht mehr.
+  const setze = (stand) => {
+    if (zustand.ki.abbruch !== abbruch) return;
+    Object.assign(zustand.ki, { abbruch: null, ...stand });
+    zeigeKi();
+  };
+  Object.assign(zustand.ki, { abbruch, antwort: null, fehler: null });
+  zeigeKi();
+  try {
+    // Erst jetzt gelesen: Ein anderes Fenster kann die KI ausgeschaltet haben.
+    const schluessel = await liesKiSchluessel(tresor);
+    if (!schluessel) throw new KiFehler('aus');
+    setze({ antwort: await frageKi(schluessel, koerper, netz, abbruch.signal) });
+  } catch (fehler) {
+    setze({ fehler });
+  } finally {
+    clearTimeout(frist);
+  }
+}
+
+function kostenText(kosten) {
+  if (kosten === null) return 'Kosten unbekannt.';
+  return kosten < 0.001 ? 'Kostet weniger als 0.001 USD.' : `Kostet ungefähr ${kosten.toFixed(3)} USD.`;
+}
+
+function zeichneKiFrage() {
+  const { text, abbruch, antwort, fehler } = zustand.ki;
+  const abschnitt = (...inhalt) => el('section', { klasse: 'stapel ki' }, el('h2', {}, 'Frage an die KI'), ...inhalt);
+  if (!zustand.kiEin) {
+    return abschnitt(leer('Freiwillig: eigene Fragen zu deinen Summen stellen, ausgeschaltet.'),
+      el('div', { klasse: 'knoepfe' }, knopf('Einrichten', richteKiEin)));
+  }
+  const feld = notizEingabe(text);
+  feld.maxLength = FRAGE_HOECHSTENS;
+  feld.addEventListener('input', () => { zustand.ki.text = feld.value; });
+  return abschnitt(
+    beschriftet('Deine Frage', feld, 'Keine Namen oder Kontonummern hineinschreiben. Höchstens '
+      + `${FRAGE_HOECHSTENS} Zeichen. Jede Frage steht für sich.`),
+    el('div', { klasse: 'knoepfe' }, ...(abbruch
+      ? [knopf('Abbrechen', () => abbruch.abort())]
+      : [knopf('Vorschau', () => versuche(zeigeFrageVorschau), 'haupt'), knopf('Ausschalten', frageKiAusschalten)])),
+    abbruch ? el('p', { role: 'status' }, 'Warte auf die Antwort …') : null,
+    fehler ? el('p', { klasse: 'fehler', role: 'alert' }, fehler instanceof KiFehler
+      ? fehler.message : 'Das hat nicht geklappt. Es kam keine Antwort.') : null,
+    antwort ? el('div', { klasse: 'karte stapel', role: 'status' },
+      el('p', { klasse: 'notiz' }, antwort.text),
+      antwort.abgeschnitten ? el('p', { klasse: 'warnung' }, 'Die Antwort war zu lang und ist abgeschnitten.') : null,
+      leer(`KI-Antwort, kann falsch sein. ${kostenText(antwort.kosten)}`)) : null,
+  );
+}
+
+function zeichneKiEinstellung() {
+  return el('section', { klasse: 'karte stapel ki' },
+    el('h2', {}, 'Fragen an die KI'),
+    leer(zustand.kiEin
+      ? 'Eingeschaltet. Das Fragefeld steht unter «Buchungen», «Assistent» zuunterst.'
+      : 'Ausgeschaltet. Freiwillig: eigene Fragen zu deinen Summen stellen.'),
+    el('div', { klasse: 'knoepfe' }, zustand.kiEin
+      ? knopf('Ausschalten', frageKiAusschalten) : knopf('Einrichten', richteKiEin)));
+}
+
+// ---------- Rechnungen aus Gmail ----------
+
+const NUR_AM_COMPUTER = 'Rechnungen aus Gmail suchst du am Computer. Sie kommen danach über den Abgleich hierher.';
+const gmailRueckkehr = () => new URL('gmail.html', document.baseURI).href;
+
+async function liesClientId(tresor) {
+  const paket = await speicher.lies('gmail');
+  return paket ? (await entschluessle(tresor, paket)).clientId : null;
+}
+
+async function ladeClientId(tresor) {
+  const clientId = await liesClientId(tresor).catch(() => null);
+  if (zustand.tresor !== tresor || !clientId) return;
+  zustand.gmailId = clientId;
+  if (zustand.bereich === 'rechnungen') zeichne();
+  else zeigeGmail();
+}
+
+// Zeichnet wie «zeigeKi» nur diesen Abschnitt neu.
+function zeigeGmail() {
+  document.querySelector('.gmail')?.replaceWith(
+    zustand.bereich === 'mehr' ? zeichneGmailEinstellung() : zeichneGmail(),
+  );
+}
+
+// Vergisst Zugang, Mails und eine laufende Anmeldung. Dafür braucht es keine Verbindung.
+function vergissGmail() {
+  zustand.gmail.anmeldung?.beende();
+  zustand.gmail.abbruch?.abort();
+  zustand.gmail = leeresGmail();
+}
+
+// Eigener verschlüsselter Eintrag wie der Schlüssel für die KI. Null löscht ihn.
+async function merkeClientId(clientId) {
+  const { tresor } = zustand;
+  await warteschlange.reihe(async () => {
+    await pruefeGespeichertenStand();
+    await speicher.schreibe(null, zustand.iv, {
+      gmail: clientId ? await verschluessle(tresor, { clientId }) : null,
+    });
+  });
+  if (zustand.tresor !== tresor) return;
+  vergissGmail();
+  zustand.gmailId = clientId;
+  zeigeGmail();
+}
+
+function richteGmailEin() {
+  const clientId = eingabe({ maxLength: 300 });
+  const adresse = gmailRueckkehr();
+  const kopiere = knopf('Adresse kopieren', async () => {
+    try {
+      await navigator.clipboard.writeText(adresse);
+      kopiere.textContent = 'Adresse kopiert';
+    } catch {
+      kopiere.textContent = 'Bitte von Hand markieren';
+    }
+  });
+  zeigeDialog({
+    titel: 'Gmail einrichten',
+    inhalt: [
+      el('p', {}, 'Zahlzeit sucht nur nach Mails mit PDF und liest sie nur. Es ändert, löscht oder versendet '
+        + 'nie eine Mail.'),
+      el('p', {}, 'In der Google Cloud Console ein Projekt anlegen, die Gmail API einschalten, die '
+        + 'Zustimmungsseite im Testbetrieb mit deiner Adresse als Testbenutzer einrichten und eine Client-ID '
+        + 'vom Typ Webanwendung erstellen. Schritt für Schritt steht es im README.'),
+      el('div', { klasse: 'zeile konto' },
+        el('span', { klasse: 'leise' }, `Weiterleitungsadresse, genau so eintragen: ${adresse}`), kopiere),
+      beschriftet('Client-ID', clientId, 'Endet auf «.apps.googleusercontent.com». Bleibt verschlüsselt auf '
+        + 'diesem Gerät.'),
+    ],
+    beiOk: async () => {
+      await merkeClientId(leseClientId(clientId.value));
+      melde('Eingerichtet. «Aus Gmail» steht jetzt unter «Rechnungen».');
+    },
+  });
+}
+
+function frageGmailEntfernen() {
+  frage('Gmail entfernen?', 'Die Client-ID wird auf diesem Gerät gelöscht. Übernommene Rechnungen bleiben.',
+    'Client-ID löschen', async () => {
+      await merkeClientId(null);
+      melde('Gmail ist entfernt.');
+    });
+}
+
+function zeichneGmailEinstellung() {
+  let lage = 'Nicht eingerichtet. Freiwillig: Rechnungen als PDF in deinen Mails suchen.';
+  if (INSTALLIERT) lage = NUR_AM_COMPUTER;
+  else if (zustand.gmailId) lage = 'Eingerichtet. «Aus Gmail» steht unter «Rechnungen».';
+  return el('section', { klasse: 'karte stapel gmail' },
+    el('h2', {}, 'Rechnungen aus Gmail'),
+    leer(lage),
+    INSTALLIERT ? null : el('div', { klasse: 'knoepfe' }, zustand.gmailId
+      ? knopf('Entfernen', frageGmailEntfernen) : knopf('Gmail einrichten', richteGmailEin)));
+}
+
+// Das Fenster muss direkt im Klick aufgehen, davor darf nichts warten.
+function sucheInGmail() {
+  const { zugang, bis } = zustand.gmail;
+  vergissGmail();
+  if (zugang && Date.now() < bis) {
+    Object.assign(zustand.gmail, { zugang, bis });
+    ladeMails();
+    return;
+  }
+  const state = neuerState();
+  zustand.gmail.anmeldung = warteAufAnmeldung(state);
+  const fenster = window.open(anmeldeAdresse(zustand.gmailId, gmailRueckkehr(), state), '_blank',
+    'popup,width=520,height=680');
+  if (fenster) fenster.opener = null;
+  else scheitereAnmeldung('fenster');
+  zeigeGmail();
+}
+
+function scheitereAnmeldung(art) {
+  vergissGmail();
+  zustand.gmail.fehler = new GmailFehler(art);
+  zeigeGmail();
+}
+
+// Nimmt genau eine Antwort an. Was nicht zum «state» passt, beendet die Anmeldung.
+function warteAufAnmeldung(state) {
+  const kanal = new BroadcastChannel(KANAL);
+  const frist = setTimeout(() => scheitereAnmeldung('frist'), ANMELDEFRIST_MS);
+  const anmeldung = {
+    beende: () => {
+      clearTimeout(frist);
+      kanal.close();
+    },
+  };
+  kanal.addEventListener('message', ({ data }) => {
+    if (data?.art !== 'rueckkehr' || zustand.gmail.anmeldung !== anmeldung) return;
+    kanal.postMessage({ art: 'erhalten' });
+    try {
+      const { zugang, dauer } = leseRueckkehr(String(data.text), state);
+      vergissGmail();
+      Object.assign(zustand.gmail, { zugang, bis: Date.now() + dauer * 1000 });
+      ladeMails();
+    } catch (fehler) {
+      scheitereAnmeldung(fehler.art ?? 'anmeldung');
+    }
+  });
+  return anmeldung;
+}
+
+// Führt eine Abfrage mit dem Zugang aus. Ergibt null, wenn sie scheitert, abgebrochen wird oder
+// der Zugang unterdessen vergessen ist.
+async function mitGmail(arbeit) {
+  const { gmail } = zustand;
+  const abbruch = new AbortController();
+  Object.assign(gmail, { abbruch, fehler: null });
+  zeigeGmail();
+  let ergebnis = null;
+  try {
+    if (!gmail.zugang || Date.now() >= gmail.bis) throw new GmailFehler('abgelaufen');
+    ergebnis = await arbeit(gmail.zugang, abbruch.signal);
+  } catch (fehler) {
+    if (!abbruch.signal.aborted) {
+      gmail.fehler = fehler instanceof GmailFehler ? fehler : new GmailFehler('antwort');
+      if (gmail.fehler.art === 'abgelaufen') gmail.zugang = null;
+    }
+  }
+  if (abbruch.signal.aborted) ergebnis = null;
+  gmail.abbruch = null;
+  if (zustand.gmail !== gmail) return null;
+  zeigeGmail();
+  return ergebnis;
+}
+
+async function ladeMails() {
+  const { gmail } = zustand;
+  const mails = await mitGmail((zugang, signal) => sucheMails(zugang, netz, signal));
+  if (!mails) return;
+  gmail.mails = mails;
+  zeigeGmail();
+}
+
+async function liesAnhang(mail, anhang) {
+  if (zustand.gmail.abbruch) return;
+  const gelesenes = await mitGmail(async (zugang, signal) => (
+    werteAus(await ladeAnhang(zugang, mail.id, anhang, netz, signal))
+  ));
+  if (!gelesenes) return;
+  // Eine angefangene Eingabe darf nicht verloren gehen.
+  if (hole('dialog').open) melde('Nicht eingelesen, weil ein anderes Fenster offen ist. Bitte nochmals wählen.');
+  else zeigeGelesenes(gelesenes, mail.kennung);
+}
+
+function blendeMailAus(mail) {
+  versuche(async () => {
+    await aendere((daten, werk) => merkeMail(daten, mail.kennung, 'ausgeblendet', werk));
+    melde('Ausgeblendet. In Gmail bleibt die Mail, wie sie ist.');
+  });
+}
+
+// Absender, Betreff und Dateiname sind fremder Text und erscheinen nur als Text.
+function mailKarte(mail, uebernommen, laeuft) {
+  const zeit = new Date(mail.zeit);
+  const datum = `${zwei(zeit.getDate())}.${zwei(zeit.getMonth() + 1)}.${zeit.getFullYear()}`;
+  return el('li', { klasse: 'karte eintrag' },
+    el('p', { klasse: 'name' }, mail.betreff || 'Ohne Betreff'),
+    leer(`${mail.absender || 'Ohne Absender'}, ${datum}`),
+    uebernommen ? el('p', {}, 'schon übernommen') : null,
+    ...mail.anhaenge.map((anhang) => el('div', { klasse: 'zeile konto' },
+      el('span', { klasse: 'leise' }, anhang.name || 'PDF ohne Namen'),
+      Object.assign(knopf('PDF einlesen', () => liesAnhang(mail, anhang)), { disabled: laeuft }))),
+    el('div', { klasse: 'knoepfe' }, knopf('Ausblenden', () => blendeMailAus(mail))));
+}
+
+function zeichneGmail() {
+  if (INSTALLIERT) return el('section', { klasse: 'gmail' }, leer(NUR_AM_COMPUTER));
+  const { zugang, anmeldung, abbruch, mails, fehler } = zustand.gmail;
+  if (![zugang, anmeldung, abbruch, mails, fehler].some(Boolean)) {
+    return el('section', { klasse: 'gmail', hidden: true });
+  }
+  const gemerkte = new Map(aktive(zustand.daten.mails).map((m) => [m.id, m.zustand]));
+  const sichtbare = (mails ?? []).filter((m) => gemerkte.get(m.kennung) !== 'ausgeblendet');
+  return el('section', { klasse: 'stapel gmail' },
+    el('h2', {}, 'Mails mit PDF'),
+    fehler ? el('p', { klasse: 'fehler', role: 'alert' }, fehler.message) : null,
+    anmeldung ? el('p', { role: 'status' }, 'Bitte im Fenster von Google anmelden …') : null,
+    abbruch ? el('p', { role: 'status' }, 'Zahlzeit liest aus Gmail …') : null,
+    mails && !sichtbare.length ? leer('Alle gefundenen Mails sind ausgeblendet.') : null,
+    sichtbare.length ? el('ul', { klasse: 'stapel raster' },
+      ...sichtbare.map((m) => mailKarte(m, gemerkte.get(m.kennung) === 'uebernommen', Boolean(abbruch)))) : null,
+    el('div', { klasse: 'knoepfe' },
+      abbruch ? knopf('Suche abbrechen', () => abbruch.abort()) : null,
+      anmeldung ? knopf('Anmeldung abbrechen', meldeGmailAb) : null,
+      anmeldung ? null : knopf(zugang ? 'Abmelden' : 'Liste schliessen', meldeGmailAb)));
+}
+
+function meldeGmailAb() {
+  vergissGmail();
+  zeigeGmail();
+}
+
 // ---------- Sperren und Entsperren ----------
 
 function sperre() {
   clearTimeout(abgleichUhr);
+  zustand.ki.abbruch?.abort();
+  vergissGmail();
   zustand.abbruch?.abort();
   zustand.einrichtung?.abort();
   leereZustand();
@@ -735,6 +1228,7 @@ function merkeEingabe() {
 function pruefeZeit() {
   if (abgelaufen()) sperre();
   else if (zustand.tresor && zustand.tag !== heute()) zeichne();
+  if (zustand.gmail.zugang && Date.now() >= zustand.gmail.bis) zustand.gmail.zugang = null;
 }
 
 async function zeigeSperrbildschirm(hinweis = '') {
@@ -798,14 +1292,15 @@ function entsperrFormular(hinweis, bisherigerIv) {
 
 // Für beschädigte Browserdaten oder ein vergessenes Passwort: ersetzt die gespeicherten Daten,
 // ohne sie zu öffnen. Ab dann gilt das Passwort der Sicherung. Der ersetzte Bestand bleibt
-// verschlüsselt aufbewahrt. Der Zugangsschlüssel gehörte zum alten Passwort und fällt weg.
+// verschlüsselt aufbewahrt. Zugangsschlüssel, Schlüssel für die KI und Client-ID für Gmail gehörten
+// zum alten Passwort und fallen weg.
 // Auch von der Prüfseite benutzt.
 export async function ersetzeDurchSicherung(ablage, text, passwort, bisherigerIv) {
   const daten = pruefeDaten(await leseSicherung(text, passwort));
   const tresor = await neuerTresor(passwort);
   const paket = await verschluessle(tresor, daten);
   const ersetzt = await ablage.lies();
-  await ablage.schreibe(paket, bisherigerIv, { ersetzt, zugang: null, basis: null });
+  await ablage.schreibe(paket, bisherigerIv, { ersetzt, zugang: null, basis: null, ki: null, gmail: null });
   return { tresor, daten, iv: paket.iv };
 }
 
@@ -815,7 +1310,7 @@ export async function holeErsetzten(ablage, passwort, bisherigerIv) {
   const { tresor, daten } = await oeffne(passwort, paket);
   pruefeDaten(daten);
   const ersetzt = await ablage.lies();
-  await ablage.schreibe(paket, bisherigerIv, { ersetzt, zugang: null, basis: null });
+  await ablage.schreibe(paket, bisherigerIv, { ersetzt, zugang: null, basis: null, ki: null, gmail: null });
   return { tresor, daten, iv: paket.iv };
 }
 
@@ -823,7 +1318,7 @@ function rueckholFormular(bisherigerIv) {
   const passwort = el('input', { type: 'password', autocomplete: 'off' });
   return passwortFormular([
     el('p', {}, 'Holt den Bestand zurück, den du hier zuletzt durch eine Sicherung ersetzt hast. '
-      + 'Der jetzige Bestand wird dafür aufbewahrt. Ein Abgleich ist danach neu einzurichten.'),
+      + 'Der jetzige Bestand wird dafür aufbewahrt. Abgleich, Fragen an die KI und Gmail sind danach neu einzurichten.'),
     beschriftet('Passwort des ersetzten Bestands', passwort),
   ], 'Zurückholen', '', async () => {
     let ergebnis;
@@ -951,6 +1446,8 @@ function entsperre(tresor, daten, iv) {
   zeichne();
   // Bittet den Browser, die Daten bei Platzmangel nicht zu räumen. Eine Garantie ist das nicht.
   navigator.storage?.persist?.().catch(() => {});
+  ladeKi(tresor);
+  ladeClientId(tresor);
   beginneAbgleich(tresor);
 }
 
@@ -1001,21 +1498,57 @@ function kachel(titel, wert, zusatz, klasse = '') {
     zusatz ? el('p', { klasse: 'leise' }, zusatz) : null);
 }
 
+// Was überfällig oder bald fällig ist, unabhängig vom gewählten Monat.
+function zeichneDringende(dringende, tag) {
+  const weitere = dringende.length - DRINGENDE_HOECHSTENS;
+  return el('section', { klasse: 'karte stapel' },
+    el('h2', {}, 'Jetzt daran denken'),
+    ...dringende.slice(0, DRINGENDE_HOECHSTENS).map((r) => el('div', {},
+      el('div', { klasse: 'zeile' },
+        el('span', { klasse: 'name' }, r.empfaenger),
+        el('span', { klasse: 'betrag' }, formatBetrag(r.betrag))),
+      istUeberfaellig(r, tag)
+        ? el('p', { klasse: 'warnung' }, `Überfällig seit ${formatDatum(r.faellig)}`)
+        : el('p', { klasse: 'leise' }, `fällig ${formatDatum(r.faellig)}`))),
+    el('div', { klasse: 'knoepfe' },
+      knopf(weitere > 0 ? `und ${weitere} weitere` : 'Zu den Rechnungen',
+        () => geheZu({ bereich: 'rechnungen', filter: 'offen', monat: monatVon(tag) }))));
+}
+
+const UEBERSICHTEN = [['monat', 'Monat'], ['statistik', 'Statistik']];
+
 function zeichneUebersicht() {
-  const { daten, monat } = zustand;
-  const tag = heute();
-  const stand = monatsStand(daten, monat, tag);
-  const budget = budgetStand(daten, monat);
-  const pflichten = verpflichtungen(daten, monat, tag);
-  const letzte = buchungenImMonat(daten, monat).slice(0, 5);
-  const fehlbetrag = stand.ueberschuss < 0;
-  const hinweise = auffaelligeTexte(vergleiche(daten, monat, tag), findeRegelmaessige(daten, tag)).slice(0, 3);
+  const { uebersicht } = zustand;
   return [
     el('h1', {}, 'Übersicht'),
+    umschalter('Ansicht', UEBERSICHTEN, uebersicht, (wert) => waehle({ uebersicht: wert })),
+    ...(uebersicht === 'statistik' ? zeichneStatistik() : zeichneMonatsUebersicht()),
+  ];
+}
+
+function zeichneMonatsUebersicht() {
+  const { daten, monat } = zustand;
+  const tag = heute();
+  const dringende = erinnerungen(daten, tag);
+  const obenGezeigte = dringende.slice(0, DRINGENDE_HOECHSTENS);
+  const stand = monatsStand(daten, monat, tag);
+  const budget = budgetStand(daten, monat);
+  const pflichten = verpflichtungen(daten, monat, tag).filter((r) => !obenGezeigte.includes(r));
+  const letzte = buchungenImMonat(daten, monat).slice(0, 5);
+  const fehlbetrag = stand.ueberschuss < 0;
+  const regelmaessige = findeRegelmaessige(daten, tag);
+  const hinweise = auffaelligeTexte(vergleiche(daten, monat, tag), regelmaessige).slice(0, 3);
+  const erwartete = erwarteteZahlungen(daten, tag, monat === monatVon(tag) ? regelmaessige.eintraege : []);
+  const ueberschuss = kachel(fehlbetrag ? 'Voraussichtlicher Fehlbetrag' : 'Voraussichtlicher Überschuss',
+    formatBetrag(stand.ueberschuss), 'Einnahmen − Ausgaben − offene Rechnungen',
+    fehlbetrag ? 'gross negativ' : 'gross');
+  if (erwartete.eintraege.length) {
+    ueberschuss.append(el('p', {}, `nach erwarteten Zahlungen ${formatBetrag(stand.ueberschuss - erwartete.summe)}`));
+  }
+  return [
+    ...(dringende.length ? [zeichneDringende(dringende, tag)] : []),
     el('div', { klasse: 'kacheln' },
-      kachel(fehlbetrag ? 'Voraussichtlicher Fehlbetrag' : 'Voraussichtlicher Überschuss',
-        formatBetrag(stand.ueberschuss), 'Einnahmen − Ausgaben − offene Rechnungen',
-        fehlbetrag ? 'gross negativ' : 'gross'),
+      ueberschuss,
       kachel('Einnahmen', formatBetrag(stand.einnahmen)),
       kachel('Ausgaben', formatBetrag(stand.ausgaben)),
       kachel('Offene Rechnungen', formatBetrag(stand.offen),
@@ -1023,26 +1556,143 @@ function zeichneUebersicht() {
       kachel('Verbleibendes Budget',
         budget.zeilen.length ? formatBetrag(budget.verbleibend) : '–',
         budget.zeilen.length ? '' : 'Noch kein Budget gesetzt')),
-    el('div', { klasse: 'knoepfe' },
-      knopf(`${stand.anzahlUeberfaellig} überfällig`,
-        () => geheZu({ bereich: 'rechnungen', filter: 'ueberfaellig' }),
-        stand.anzahlUeberfaellig ? 'gefahr' : ''),
-      knopf(`${stand.anzahlBaldFaellig} in den nächsten 7 Tagen fällig`,
-        () => geheZu({ bereich: 'rechnungen', filter: 'offen', monat: monatVon(tag) }))),
     ...(hinweise.length ? [el('section', { klasse: 'karte stapel' },
       el('h2', {}, 'Das fällt auf'),
       ...hinweise.map(({ text }) => el('p', { klasse: 'notiz' }, text)),
       el('div', { klasse: 'knoepfe' },
         knopf('Zum Assistenten', () => geheZu({ bereich: 'buchungen', ansicht: 'assistent' }))))] : []),
+    ...(erwartete.eintraege.length ? [el('section', { klasse: 'karte stapel' },
+      el('h2', {}, 'Erwartete Zahlungen'),
+      ...erwartete.eintraege.map((e) => el('div', { klasse: 'zeile' },
+        el('span', { klasse: 'name' }, `${formatDatum(e.faellig)}, ${e.name}`),
+        el('span', { klasse: 'betrag' }, formatBetrag(e.betrag)))),
+      el('p', {}, `Total ${formatBetrag(erwartete.summe)}, noch nicht verbucht`))] : []),
     el('div', { klasse: 'spalten' },
       el('section', { klasse: 'stapel' },
         el('h2', {}, 'Bevorstehende Verpflichtungen'),
         pflichten.length
           ? el('ul', { klasse: 'stapel' }, ...pflichten.map((r) => rechnungsKarte(r, tag)))
-          : leer('Keine offenen Rechnungen.')),
+          : leer(obenGezeigte.length ? 'Keine weiteren offenen Rechnungen.' : 'Keine offenen Rechnungen.')),
       el('section', { klasse: 'stapel' },
         el('h2', {}, 'Letzte Buchungen'),
         letzte.length ? buchungsListe(letzte) : leer('Noch keine Buchungen in diesem Monat.'))),
+  ];
+}
+
+// ---------- Statistik ----------
+
+const KATEGORIEN_HOECHSTENS = 8;
+const HAENDLER_HOECHSTENS = 5;
+
+// Runde Zahl, bis zu der die Skala reicht, in Rappen.
+function skalaBis(hoechster) {
+  const franken = Math.max(hoechster / 100, 10);
+  const stufe = 10 ** Math.floor(Math.log10(franken));
+  return [1, 2, 4, 6, 8, 10].find((f) => f * stufe >= franken) * stufe * 100;
+}
+
+const skalaText = (rappen) => String(rappen / 100).replace(/\B(?=(\d{3})+$)/g, '’');
+
+// Säulen je Monat. «reihen» sind { name, klasse, werte }, «text» beschreibt einen Monat ganz.
+// Zeigen, Antippen oder die Tastatur bringen diesen Text über die Säulen.
+function saeulen(monate, reihen, text) {
+  const bis = skalaBis(Math.max(...reihen.flatMap((r) => r.werte)));
+  const lage = el('p', { klasse: 'notiz ablesen', role: 'status' });
+  const spalten = monate.map(({ monat }, i) => {
+    const spalte = el('button', { type: 'button', klasse: 'saeulenmonat', 'aria-label': text(i) },
+      el('span', { klasse: 'saeulenpaar' }, ...reihen.map(({ klasse, werte }) => {
+        const saeule = el('span', { klasse: `saeule ${klasse}` });
+        saeule.style.height = `${(werte[i] * 100) / bis}%`;
+        return saeule;
+      })),
+      el('span', { klasse: 'saeulenname' }, formatMonat(monat).slice(0, 3)));
+    return spalte;
+  });
+  const zeige = (i) => {
+    lage.textContent = text(i);
+    spalten.forEach((s, j) => s.classList.toggle('gewaehlt', i === j));
+  };
+  spalten.forEach((spalte, i) => {
+    for (const art of ['mouseenter', 'focus', 'click']) spalte.addEventListener(art, () => zeige(i));
+  });
+  zeige(monate.length - 1);
+  return [
+    reihen.length > 1 ? el('div', { klasse: 'legende' }, ...reihen.map(({ name, klasse }) => (
+      el('span', {}, el('span', { klasse: `muster ${klasse}` }), name)))) : null,
+    lage,
+    el('div', { klasse: 'saeulen' },
+      ...[bis, bis / 2, 0].map((wert, i) => {
+        const linie = el('span', { klasse: 'skala', 'aria-hidden': 'true' }, skalaText(wert));
+        linie.style.setProperty('--hoehe', String(i / 2));
+        return linie;
+      }),
+      ...spalten),
+  ].filter(Boolean);
+}
+
+// Waagrechte Balken, im Verhältnis zum grössten.
+function rangliste(gruppen, gesamt) {
+  const hoechster = Math.max(...gruppen.map((g) => g.betrag));
+  return gruppen.map(({ name, betrag }) => el('div', {},
+    el('div', { klasse: 'zeile' },
+      el('span', { klasse: 'name' }, name),
+      el('span', { klasse: 'betrag' }, `${formatBetrag(betrag)}, ${formatAnteil(betrag, gesamt)}`)),
+    balken(betrag, hoechster)));
+}
+
+function zeichneMonatstabelle(monate) {
+  const kopf = ['Monat', 'Einnahmen', 'Ausgaben', 'Übrig'].map((t) => el('th', { scope: 'col' }, t));
+  return el('div', { klasse: 'tabelle' }, el('table', {},
+    el('thead', {}, el('tr', {}, ...kopf)),
+    el('tbody', {}, ...monate.map((m) => el('tr', {},
+      el('th', { scope: 'row' }, formatMonat(m.monat)),
+      ...[m.einnahmen, m.ausgaben, m.uebrig].map((b) => el('td', {}, formatBetrag(b).slice(4))))))));
+}
+
+function zeichneStatistik() {
+  const { daten, monat, statistikMonate, statistikKategorie } = zustand;
+  const anzahl = statistikMonate === 'jahr' ? Number(monat.slice(5)) : Number(statistikMonate);
+  const wahl = umschalter('Zeitraum', [['6', '6 Monate'], ['12', '12 Monate'], ['jahr', `Jahr ${monat.slice(0, 4)}`]],
+    statistikMonate, (wert) => waehle({ statistikMonate: wert }));
+  const stand = statistik(daten, monat, anzahl, heute());
+  const { monate, einnahmen, ausgaben, uebrig, kategorien, haendler } = stand;
+  if (!monate.length) return [wahl, leer('In diesem Zeitraum gibt es noch keine Buchungen.')];
+  const nachMonat = ({ monat: m, laeuft }) => `${formatMonat(m)}${laeuft ? ' (läuft noch)' : ''}`;
+  const uebrige = kategorien.slice(KATEGORIEN_HOECHSTENS);
+  const gezeigte = [...kategorien.slice(0, KATEGORIEN_HOECHSTENS), ...(uebrige.length
+    ? [{ name: `Weitere ${uebrige.length}`, betrag: uebrige.reduce((s, k) => s + k.betrag, 0) }] : [])];
+  const verlaufVon = kategorien.find((k) => k.name === statistikKategorie) ?? kategorien[0];
+  const feld = auswahl(kategorien.map((k) => [k.name, k.name]), verlaufVon?.name);
+  feld.addEventListener('change', () => waehle({ statistikKategorie: feld.value }));
+  return [
+    wahl,
+    leer(`${formatMonat(monate[0].monat)} bis ${formatMonat(monate.at(-1).monat)}, ohne Umbuchungen`),
+    el('div', { klasse: 'kacheln' },
+      kachel('Einnahmen', formatBetrag(einnahmen)),
+      kachel('Ausgaben', formatBetrag(ausgaben)),
+      kachel(uebrig < 0 ? 'Zu viel ausgegeben' : 'Übrig geblieben', formatBetrag(Math.abs(uebrig)),
+        einnahmen > 0 && uebrig >= 0 ? `${formatAnteil(uebrig, einnahmen)} der Einnahmen` : ''),
+      kachel('Ausgaben je Monat', formatBetrag(stand.schnitt), 'im Schnitt')),
+    el('section', { klasse: 'karte stapel' },
+      el('h2', {}, 'Einnahmen und Ausgaben'),
+      ...saeulen(monate, [
+        { name: 'Einnahmen', klasse: 'ein', werte: monate.map((m) => m.einnahmen) },
+        { name: 'Ausgaben', klasse: 'aus', werte: monate.map((m) => m.ausgaben) },
+      ], (i) => `${nachMonat(monate[i])}: Einnahmen ${formatBetrag(monate[i].einnahmen)}, Ausgaben `
+        + `${formatBetrag(monate[i].ausgaben)}, übrig ${formatBetrag(monate[i].uebrig)}`),
+      aufklappbar(['Als Tabelle'], () => [zeichneMonatstabelle(monate)], '')),
+    ...(kategorien.length ? [el('div', { klasse: 'spalten' },
+      el('section', { klasse: 'karte stapel' },
+        el('h2', {}, 'Wofür du Geld ausgibst'), ...rangliste(gezeigte, ausgaben)),
+      el('div', { klasse: 'stapel' },
+        el('section', { klasse: 'karte stapel' },
+          el('h2', {}, 'Verlauf einer Kategorie'),
+          beschriftet('Kategorie', feld),
+          ...saeulen(monate, [{ name: verlaufVon.name, klasse: 'aus', werte: verlaufVon.jeMonat }],
+            (i) => `${nachMonat(monate[i])}: ${formatBetrag(verlaufVon.jeMonat[i])}`)),
+        el('section', { klasse: 'karte stapel' },
+          el('h2', {}, 'Wo du am meisten ausgibst'),
+          ...rangliste(haendler.slice(0, HAENDLER_HOECHSTENS), ausgaben))))] : []),
   ];
 }
 
@@ -1050,7 +1700,7 @@ function zeichneUebersicht() {
 
 // Auch von der Prüfseite benutzt.
 export function rechnungsKarte(rechnung, tag, knoepfe = []) {
-  const angaben = [`fällig ${formatDatum(rechnung.faellig)}`, rechnung.kategorie];
+  const angaben = [`fällig ${formatDatum(rechnung.faellig)}`, kategorieName(rechnung.kategorie)];
   if (rechnung.wiederholung !== 'keine') angaben.push(WIEDERHOLUNGEN[rechnung.wiederholung].toLowerCase());
   let lage = null;
   if (rechnung.vorschau) lage = el('p', { klasse: 'leise' }, 'Vorschau, noch nicht erfasst');
@@ -1063,7 +1713,24 @@ export function rechnungsKarte(rechnung, tag, knoepfe = []) {
     el('p', { klasse: 'leise' }, angaben.join(' · ')),
     lage,
     rechnung.notiz ? el('p', { klasse: 'notiz' }, rechnung.notiz) : null,
-    knoepfe.length ? el('div', { klasse: 'knoepfe' }, ...knoepfe) : null);
+    ...(knoepfe.length ? [...kontoangaben(rechnung), el('div', { klasse: 'knoepfe' }, ...knoepfe)] : []));
+}
+
+// IBAN und Referenz einer eingelesenen Rechnung, einzeln zum Kopieren.
+function kontoangaben({ iban, referenz }) {
+  return [['IBAN', iban], ['Referenz', referenz]].filter(([, wert]) => wert).map(([name, wert]) => {
+    const kopiere = knopf(`${name} kopieren`, async () => {
+      try {
+        await navigator.clipboard.writeText(wert);
+        kopiere.textContent = `${name} kopiert`;
+      } catch {
+        kopiere.textContent = 'Bitte von Hand markieren';
+      }
+      setTimeout(() => { kopiere.textContent = `${name} kopieren`; }, 3000);
+    });
+    return el('div', { klasse: 'zeile konto' },
+      el('span', { klasse: 'leise' }, `${name} ${formatKontoangabe(wert)}`), kopiere);
+  });
 }
 
 function rechnungsKnoepfe(rechnung) {
@@ -1073,6 +1740,7 @@ function rechnungsKnoepfe(rechnung) {
       ? knopf('Zahlung zurücknehmen', () => frageZuruecknehmen(rechnung))
       : knopf('Bezahlt', () => frageBezahlt(rechnung), 'haupt'),
     knopf('Bearbeiten', () => bearbeiteRechnung(rechnung)),
+    ...(rechnung.bezahltAm ? [] : [knopf('In Kalender', () => versuche(() => zeigeKalender(rechnung)))]),
   ];
 }
 
@@ -1086,7 +1754,8 @@ function zeichneRechnungen() {
   };
   const erklaerung = {
     offen: `Unbezahlt im ${formatMonat(monat)}`
-      + (monat === monatVon(tag) ? ', dazu ältere und in den nächsten 7 Tagen fällige' : ''),
+      + (monat === monatVon(tag) ? ', dazu ältere und in den nächsten '
+        + `${Math.max(7, vorlaufzeit(daten))} Tagen fällige` : ''),
     ueberfaellig: 'Überfällige aus allen Monaten',
     bezahlt: `Bezahlt im ${formatMonat(monat)}`,
   };
@@ -1094,7 +1763,11 @@ function zeichneRechnungen() {
   return [
     el('div', { klasse: 'zeile' },
       el('h1', {}, 'Rechnungen'),
-      knopf('Rechnung erfassen', () => bearbeiteRechnung(null), 'haupt')),
+      el('div', { klasse: 'knoepfe rechts' },
+        knopf('Rechnung erfassen', () => bearbeiteRechnung(null), 'haupt'),
+        knopf('Rechnung einlesen', waehleRechnungsdatei),
+        zustand.gmailId && !INSTALLIERT ? knopf('Aus Gmail', sucheInGmail) : null)),
+    zeichneGmail(),
     umschalter('Filter', [['offen', 'Offen'], ['ueberfaellig', 'Überfällig'], ['bezahlt', 'Bezahlt']],
       filter, (wert) => waehle({ filter: wert })),
     leer(erklaerung[filter]),
@@ -1105,37 +1778,182 @@ function zeichneRechnungen() {
   ];
 }
 
-function bearbeiteRechnung(rechnung) {
+// Die Datei wird nur gelesen. Gespeichert wird erst, was der Benutzer im Formular bestätigt.
+function waehleRechnungsdatei() {
+  const datei = el('input', { type: 'file', accept: 'image/*,application/pdf,.pdf' });
+  const { tresor } = zustand;
+  zeigeDialog({
+    titel: 'Rechnung einlesen',
+    inhalt: [
+      el('p', {}, 'Wähle ein Bild oder PDF mit dem QR-Code der Rechnung. Danach siehst du das ausgefüllte '
+        + 'Formular, gespeichert wird noch nichts.'),
+      beschriftet('Datei', datei, 'Die Datei wird nur auf diesem Gerät gelesen und nicht aufbewahrt. '
+        + 'Das kann einen Moment dauern.'),
+    ],
+    ok: 'Einlesen',
+    beiOk: async () => {
+      if (!datei.files[0]) throw new EingabeFehler('Bitte eine Datei wählen.');
+      const gelesenes = await werteAus(datei.files[0]);
+      // Unterdessen gesperrt: nichts mehr in die Seite holen.
+      if (zustand.tresor === tresor) zeigeGelesenes(gelesenes);
+    },
+  });
+}
+
+async function werteAus(datei) {
+  try {
+    const { codes, text } = await liesRechnung(datei);
+    return { rechnungen: deuteFund(codes, text), problem: null };
+  } catch (fehler) {
+    return {
+      rechnungen: [],
+      problem: fehler instanceof EingabeFehler ? fehler.message : 'Diese Datei lässt sich nicht lesen.',
+    };
+  }
+}
+
+// «mail» ist die unlesbare Kennung der Mail, wenn das PDF aus Gmail kommt. Sie geht bis zum
+// Speichern mit, erst dann gilt die Mail als übernommen.
+function zeigeGelesenes({ rechnungen, problem }, mail = null) {
+  if (problem) zeigeNichtGelesen(problem, mail);
+  else if (rechnungen.length > 1) waehleGelesene(rechnungen, mail);
+  else bearbeiteRechnung(null, vorlageVon(rechnungen[0]), mail);
+}
+
+function zeigeNichtGelesen(problem, mail) {
+  zeigeDialog({
+    titel: 'Nicht eingelesen',
+    inhalt: [el('p', { role: 'alert' }, problem), leer('Es wurde nichts gespeichert.')],
+    ok: 'Von Hand erfassen',
+    beiOk: () => bearbeiteRechnung(null, null, mail),
+  });
+}
+
+function waehleGelesene(rechnungen, mail) {
+  const wahl = auswahl(rechnungen.map((r, i) => [String(i),
+    `${r.empfaenger || 'Ohne Namen'}, ${r.betrag === null ? 'ohne Betrag' : formatBetrag(r.betrag)}`]), '0');
+  zeigeDialog({
+    titel: 'Mehrere Rechnungen gefunden',
+    inhalt: [beschriftet('Rechnung', wahl, 'Für eine weitere liest du die Datei nochmals ein.')],
+    ok: 'Weiter',
+    beiOk: () => bearbeiteRechnung(null, vorlageVon(rechnungen[Number(wahl.value)]), mail),
+  });
+}
+
+// Ergänzt eine gelesene Rechnung um die Kategorie aus den Regeln und Vorschlägen.
+function vorlageVon({ mitteilung, ...gelesene }) {
+  const { kategorie, grund } = neueRegeln(zustand.daten).vorschlag(
+    { art: 'ausgabe', name: gelesene.empfaenger, person: false }, mitteilung ? [mitteilung] : [],
+  );
+  const passt = grund && kategorienJetzt().ausgaben.includes(kategorie);
+  return {
+    ...gelesene, notiz: mitteilung,
+    kategorie: passt ? kategorie : OHNE_ZUORDNUNG, grund: passt ? `Vorschlag: ${grund}` : '',
+  };
+}
+
+// «vorlage» ist eine eingelesene Rechnung, die noch nicht gespeichert ist, «mail» wie oben.
+function bearbeiteRechnung(rechnung, vorlage = null, mail = null) {
   const bezahlt = Boolean(rechnung?.bezahltAm);
-  const empfaenger = eingabe({ value: rechnung?.empfaenger ?? '' });
-  const betrag = betragEingabe(rechnung?.betrag);
-  const faellig = eingabe({ type: 'date', value: rechnung?.faellig ?? vorschlagsDatum(), disabled: bezahlt });
-  const kategorie = auswahl(alsPaare(AUSGABEKATEGORIEN), rechnung?.kategorie ?? 'Sonstiges');
+  const angaben = rechnung ?? vorlage;
+  const empfaenger = eingabe({ value: angaben?.empfaenger ?? '' });
+  const betrag = betragEingabe(angaben?.betrag ?? undefined);
+  const faellig = eingabe({ type: 'date', value: angaben?.faellig ?? vorschlagsDatum(), disabled: bezahlt });
+  const kategorie = kategorieAuswahl(kategorienJetzt().ausgaben,
+    kategorienJetzt().gueltig(angaben?.kategorie ?? 'Sonstiges'));
   const wiederholung = auswahl(Object.entries(WIEDERHOLUNGEN), rechnung?.wiederholung ?? 'keine');
   wiederholung.disabled = bezahlt;
-  const notiz = notizEingabe(rechnung?.notiz ?? '');
+  const notiz = notizEingabe(angaben?.notiz ?? '');
+  const doppelt = el('p', { klasse: 'warnung', role: 'status' });
+  const pruefeDoppelt = () => {
+    let rappen = null;
+    try {
+      rappen = leseBetrag(betrag.value);
+    } catch {
+      // Noch kein gültiger Betrag, das meldet erst das Speichern.
+    }
+    const erfasste = findeDoppelte(zustand.daten, { ...vorlage, betrag: rappen, faellig: faellig.value });
+    doppelt.textContent = erfasste ? doppeltText(erfasste) : '';
+    doppelt.hidden = !erfasste;
+  };
+  if (vorlage) {
+    pruefeDoppelt();
+    for (const feld of [betrag, faellig]) feld.addEventListener('input', pruefeDoppelt);
+  }
   zeigeDialog({
-    titel: rechnung ? 'Rechnung bearbeiten' : 'Rechnung erfassen',
+    titel: rechnung ? 'Rechnung bearbeiten' : `Rechnung ${vorlage ? 'prüfen und speichern' : 'erfassen'}`,
+    beiKonflikt: vorlage ? pruefeDoppelt : undefined,
     neu: !rechnung,
     inhalt: [
       bezahlt ? leer('Diese Rechnung ist bezahlt. Änderungen gelten auch für ihre Ausgabe. '
         + 'Fälligkeit und Wiederholung sind erst nach dem Zurücknehmen der Zahlung änderbar.') : null,
+      ...(vorlage ? [doppelt, ...vorlage.warnungen.map((text) => el('p', { klasse: 'warnung' }, text))] : []),
       beschriftet('Empfänger', empfaenger),
-      beschriftet('Betrag in CHF', betrag),
+      beschriftet('Betrag in CHF', betrag,
+        vorlage?.betrag === null ? 'Auf der Rechnung steht kein Betrag, bitte selber eintragen.' : ''),
       beschriftet('Fällig am', faellig,
         rechnung && !bezahlt && rechnung.wiederholung !== 'keine'
-          ? 'Ein neues Datum gilt auch als Ausgangstag für die folgenden Rechnungen.' : ''),
-      beschriftet('Kategorie', kategorie),
+          ? 'Ein neues Datum gilt auch als Ausgangstag für die folgenden Rechnungen.' : vorlage?.hinweis),
+      beschriftet('Kategorie', kategorie, vorlage?.grund),
       beschriftet('Wiederholung', wiederholung),
       beschriftet('Notiz', notiz),
+      ...(angaben ? kontoangaben(angaben) : []),
     ].filter(Boolean),
     loeschen: rechnung ? () => frageRechnungLoeschen(rechnung) : null,
     beiOk: async () => {
-      const gespeichert = await aendere((daten, werk) => speichereRechnung(daten, {
-        empfaenger: empfaenger.value, betrag: betrag.value, faellig: faellig.value,
-        kategorie: kategorie.value, wiederholung: wiederholung.value, notiz: notiz.value,
-      }, rechnung?.id, werk));
+      const gespeichert = await aendere((daten, werk) => {
+        const satz = speichereRechnung(daten, {
+          empfaenger: empfaenger.value, betrag: betrag.value, faellig: faellig.value,
+          kategorie: kategorie.value, wiederholung: wiederholung.value, notiz: notiz.value,
+          iban: vorlage?.iban, referenz: vorlage?.referenz,
+        }, rechnung?.id, werk);
+        if (mail) merkeMail(daten, mail, 'uebernommen', werk);
+        return satz;
+      });
       melde(`Rechnung gespeichert, fällig am ${formatDatum(gespeichert.faellig)}.`);
+      if (vorlage) await zeigeKalender(gespeichert, true);
+    },
+  });
+}
+
+// Dieselbe Rechnung ergibt auf jedem Gerät dieselbe Kennung. Die Nummer der Rechnung selber kann
+// ein Datum enthalten, darum steht sie nie in der Datei.
+async function terminKennung(id) {
+  const summe = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(`zahlzeit-termin/${id}`));
+  return [...new Uint8Array(summe)].slice(0, 16).map((zahl) => zahl.toString(16).padStart(2, '0')).join('');
+}
+
+async function zeigeKalender(rechnung, gespeichert = false) {
+  const { tresor } = zustand;
+  const kennung = await terminKennung(rechnung.id);
+  // Unterdessen gesperrt: nichts mehr anzeigen.
+  if (!tresor || zustand.tresor !== tresor) return;
+  const termin = () => terminTag(rechnung.faellig, vorlaufzeit(zustand.daten), heute(), uhrzeit());
+  const geplant = termin();
+  const titel = gespeichert ? 'Rechnung gespeichert' : 'In Kalender';
+  const zuSpaet = 'Für diese Rechnung ist kein Kalendereintrag mehr möglich: Vor der Fälligkeit am '
+    + `${formatDatum(rechnung.faellig)} gibt es keinen Morgen mehr, an dem er dich erinnern könnte.`;
+  if (!geplant) {
+    zeigeDialog({ titel, inhalt: [el('p', {}, zuSpaet)], ok: 'Schliessen', abbrechen: null, beiOk: () => {} });
+    return;
+  }
+  zeigeDialog({
+    titel,
+    inhalt: [
+      el('p', {}, `Erinnerung am ${formatDatum(geplant)} um 09:00. Im Kalender steht nur «Rechnung fällig», `
+        + 'weder Empfänger noch Betrag.'),
+      leer('Wird die Rechnung bezahlt, geändert oder gelöscht, bleibt der Kalendereintrag stehen, bis du '
+        + 'ihn selber löschst.'),
+    ],
+    ok: 'In Kalender',
+    abbrechen: gespeichert ? 'Fertig' : 'Abbrechen',
+    beiOk: async () => {
+      const tag = termin();
+      if (!tag) throw new EingabeFehler(zuSpaet);
+      const datei = new File([baueKalenderdatei(kennung, tag, uhr().toISOString())], 'Erinnerung.ics',
+        { type: 'text/calendar' });
+      if (await gibWeiter(datei) === false) throw new EingabeFehler('Abgebrochen, es wurde nichts weitergegeben.');
+      melde('Kalenderdatei weitergegeben. Bitte öffnen und den Eintrag im Kalender sichern.');
     },
   });
 }
@@ -1190,7 +2008,7 @@ function frageZuruecknehmen(rechnung) {
 function buchungsListe(buchungen) {
   return el('ul', { klasse: 'karte' }, ...buchungen.map((b) => {
     const umbuchung = b.kategorie === UMBUCHUNG;
-    const angaben = [formatDatum(b.datum), b.kategorie];
+    const angaben = [formatDatum(b.datum), kategorieName(b.kategorie)];
     if (umbuchung) angaben.push('zählt nicht mit');
     if (b.rechnungId) angaben.push('aus Rechnung');
     const einnahme = b.art === 'einnahme';
@@ -1307,6 +2125,7 @@ function zeichneAssistent() {
     abschnitt('Kommt immer wieder', zeichneRegelmaessige(regelmaessige)),
     abschnitt('Verlauf', zeichneVerlauf(verlauf(daten, monat))),
     abschnitt('Noch nicht zugeordnet', zeichneNichtZugeordnete(nichtZugeordnete(daten, monat))),
+    zeichneKiFrage(),
   ];
 }
 
@@ -1323,7 +2142,8 @@ function zeichneAuffaelliges(vergleich, regelmaessige) {
 }
 
 function zeichneRegelmaessige({ eintraege, jahr, monat }) {
-  const erklaerung = leer('Jährliche Kosten erkennt die App nur aus Rechnungen mit jährlicher Wiederholung.');
+  const erklaerung = leer('Jährliche Kosten erkennt die App nur aus Rechnungen mit jährlicher Wiederholung. '
+    + 'Andere stellst du bei der Buchung unter «Kommt immer wieder» ein.');
   if (!eintraege.length) {
     const fehlt = !aktive(zustand.daten.buchungen).length;
     return [leer(fehlt ? BUCHUNGEN_FEHLEN : 'Noch nichts erkannt, das immer wieder kommt.'), erklaerung];
@@ -1338,8 +2158,12 @@ function zeichneRegelmaessige({ eintraege, jahr, monat }) {
 
 function zeichneRegelmaessigen(eintrag) {
   const { name, kategorie, wiederholung, betrag, datum, faellig, jahr, schwankend, rechnung, buchungen } = eintrag;
-  const angaben = [kategorie, WIEDERHOLUNGEN[wiederholung].toLowerCase()];
+  const angaben = [kategorieName(kategorie), WIEDERHOLUNGEN[wiederholung].toLowerCase()];
+  const { bestaetigt, ausgeblieben } = eintrag;
+  const antwort = (text, zustandNeu, weiterAb) => knopf(text, () => versuche(() => (
+    aendere((daten, werk) => bestaetige(daten, eintrag, zustandNeu, werk, weiterAb)))));
   if (schwankend) angaben.push('schwankend');
+  if (bestaetigt && !ausgeblieben) angaben.push(`bestätigt, nächste am ${formatDatum(faellig)}`);
   if (rechnung) angaben.push(`aus Rechnung, fällig ${formatDatum(faellig)}`);
   return el('div', { klasse: 'karte stapel' },
     el('div', { klasse: 'zeile' },
@@ -1350,10 +2174,10 @@ function zeichneRegelmaessigen(eintrag) {
       + `${datum ? `letzte Zahlung ${formatDatum(datum)}` : 'noch keine Zahlung'}`),
     buchungen.length ? aufklappbar([anzahlText(buchungen.length, 'Zahlung', 'Zahlungen')],
       () => [buchungsListe(buchungen)], '') : null,
-    rechnung ? null : el('div', { klasse: 'knoepfe' }, knopf('Als Rechnung erfassen', () => frageWiederkehrende({
-      empfaenger: name, betrag, faellig, wiederholung,
-      kategorie: AUSGABEKATEGORIEN.includes(kategorie) ? kategorie : 'Sonstiges',
-    }))));
+    ausgeblieben ? el('p', { klasse: 'warnung' }, 'ausgeblieben, beendet?') : null,
+    rechnung ? null : el('div', { klasse: 'knoepfe' }, ...(ausgeblieben
+      ? [antwort('Beendet', 'beendet'), antwort('Läuft weiter', 'stimmt', heute())]
+      : [bestaetigt ? null : antwort('Stimmt', 'stimmt'), antwort('Kommt nicht wieder', 'nicht')])));
 }
 
 function zeichneVerlauf(monate) {
@@ -1369,18 +2193,63 @@ function zeichneVerlauf(monate) {
   balken(betrag, hoechster)))))];
 }
 
-function zeichneNichtZugeordnete({ gesamt, betrag, anteil, buchungen, haendler }) {
+function zeichneNichtZugeordnete({ gesamt, betrag, anteil, buchungen, haendler, vorschlaege }) {
   if (!gesamt) return [leer(BUCHUNGEN_FEHLEN)];
   const text = `Sonstiges: ${formatBetrag(betrag)} von ${formatBetrag(gesamt)}, ${anteil} aller Ausgaben`;
   return [
     leer(`Zwölf Monate bis und mit ${formatMonat(zustand.monat)}`),
     buchungen.length ? aufklappbar([text], () => [buchungsListe(buchungen)]) : el('p', {}, text),
+    vorschlaege.length ? el('div', { klasse: 'knoepfe' },
+      knopf('Alle Vorschläge übernehmen', () => frageVorschlaege(vorschlaege), 'haupt')) : null,
     ...(haendler.length ? haendler.map(zeichneNichtZugeordneten) : [leer('Hier ist kein Händler mehr zuzuordnen.')]),
-  ];
+  ].filter(Boolean);
 }
 
-function zeichneNichtZugeordneten({ schluessel, name, betrag, buchungen }) {
-  const feld = auswahl([['', 'Bitte wählen'], ...alsPaare(ZIELKATEGORIEN)], '');
+const AUSZUG_GESPERRT = 'Es sind Buchungen aus dem letzten Kontoauszug dabei. Er lässt sich danach nicht mehr '
+  + 'als Ganzes zurücknehmen.';
+
+// Ein Ja ordnet alles zu, was noch gewählt ist, und lernt es.
+function frageVorschlaege(vorschlaege) {
+  const gewaehlte = new Set(vorschlaege);
+  const auszug = letzterAuszug(zustand.daten);
+  const sperrt = auszug && !auszug.gesperrt
+    && vorschlaege.some((v) => v.buchungen.some((b) => b.auszug === auszug.id));
+  zeigeDialog({
+    titel: 'Alle Vorschläge übernehmen?',
+    inhalt: [
+      el('p', {}, 'Das gilt für alle Monate und auch für künftige Kontoauszüge.'),
+      ...(sperrt ? [el('p', {}, AUSZUG_GESPERRT)] : []),
+      ...vorschlaege.map((v) => zeichneHaken(`vorschlag ${v.schluessel}`,
+        `${istKettenregel(v.schluessel) ? 'alle ' : ''}${v.name}: ${kategorieName(v.vorschlag.kategorie)}, `
+          + anzahlText(v.anzahl, 'Buchung', 'Buchungen'),
+        true, (gewaehlt) => gewaehlte[gewaehlt ? 'add' : 'delete'](v))),
+    ],
+    ok: 'Zuordnen',
+    beiOk: async () => {
+      if (!gewaehlte.size) throw new EingabeFehler('Bitte mindestens einen Vorschlag wählen.');
+      const anzahl = await aendere((daten, werk) => uebernehmeVorschlaege(daten, [...gewaehlte], werk));
+      melde(`${anzahlText(anzahl, 'Ausgabe', 'Ausgaben')} neu zugeordnet.`);
+    },
+  });
+}
+
+// Auswahl, ob eine Regel für die ganze Kette oder nur für einen Namen gilt.
+function umfangAuswahl(kette, namen, gewaehlt) {
+  return auswahl([[kette.schluessel, `alle ${kette.name}`],
+    ...namen.map((n) => [n.schluessel, `nur ${n.name}`])], gewaehlt);
+}
+
+function zeichneNichtZugeordneten({ schluessel, name, betrag, buchungen, namen, vorschlag }) {
+  const wahl = zustand.wahlen.get(schluessel) ?? {};
+  const merke = (neu) => zustand.wahlen.set(schluessel, Object.assign(wahl, neu));
+  const ziele = zielkategorien(zustand.daten);
+  const vorgabe = wahl.kategorie ?? vorschlag?.kategorie;
+  const feld = kategorieAuswahl(ziele, ziele.includes(vorgabe) ? vorgabe : '', [['', 'Bitte wählen']]);
+  feld.addEventListener('change', () => merke({ kategorie: feld.value }));
+  const regeln = [{ schluessel, name }, ...namen];
+  const umfang = istKettenregel(schluessel) ? umfangAuswahl(regeln[0], namen,
+    regeln.some((r) => r.schluessel === wahl.umfang) ? wahl.umfang : schluessel) : null;
+  umfang?.addEventListener('change', () => merke({ umfang: umfang.value }));
   return el('div', { klasse: 'karte stapel' },
     aufklappbar([
       el('span', { klasse: 'name' }, name),
@@ -1388,24 +2257,34 @@ function zeichneNichtZugeordneten({ schluessel, name, betrag, buchungen }) {
         el('span', { klasse: 'betrag' }, formatBetrag(betrag)),
         el('span', {}, anzahlText(buchungen.length, 'Buchung', 'Buchungen'))),
     ], () => [buchungsListe(buchungen)], ''),
-    beschriftet('Kategorie', feld),
+    umfang ? leer(namen.map((n) => n.name).join(', ')) : null,
+    umfang ? beschriftet('Gilt für', umfang) : null,
+    beschriftet('Kategorie', feld, vorschlag ? `Vorschlag: ${vorschlag.grund}` : ''),
     el('div', { klasse: 'knoepfe' }, knopf('Zuordnen', () => {
-      if (feld.value) frageZuordnen(schluessel, name, feld.value);
+      const regel = regeln.find((r) => r.schluessel === (umfang?.value ?? schluessel));
+      if (feld.value) frageZuordnen(regel.schluessel, regel.name, feld.value);
       else melde('Bitte zuerst eine Kategorie wählen.');
     })));
 }
 
+// Wer betroffen ist, wenn es mehrere Namen sind, und wer wegen einer eigenen Regel nicht.
+function namenTexte({ namen, ausnahmen }) {
+  return [
+    ...(namen.length > 1 ? [`Betroffen: ${namen.join(', ')}`] : []),
+    ...(ausnahmen.length ? [`Bleibt, weil einzeln gelernt: ${ausnahmen.join(', ')}`] : []),
+  ];
+}
+
 function frageZuordnen(schluessel, name, kategorie) {
-  const { anzahl, sperrtAuszug } = pruefeUmordnen(zustand.daten, schluessel);
+  const pruefung = pruefeUmordnen(zustand.daten, schluessel);
+  const { anzahl, sperrtAuszug } = pruefung;
   const texte = [
-    `${anzahlText(anzahl, 'Ausgabe', 'Ausgaben')} von ${name} aus allen Monaten: von Sonstiges zu ${kategorie}. `
+    `${anzahlText(anzahl, 'Ausgabe', 'Ausgaben')} von ${name} aus allen Monaten: von Sonstiges zu ${kategorieName(kategorie)}. `
       + 'Das gilt auch für künftige Kontoauszüge.',
+    ...namenTexte(pruefung),
   ];
   if (kategorie === UMBUCHUNG) texte.push('Diese Beträge zählen danach nicht mehr als Ausgabe.');
-  if (sperrtAuszug) {
-    texte.push('Es sind Buchungen aus dem letzten Kontoauszug dabei. Er lässt sich danach nicht mehr als '
-      + 'Ganzes zurücknehmen.');
-  }
+  if (sperrtAuszug) texte.push(AUSZUG_GESPERRT);
   zeigeDialog({
     titel: 'Händler zuordnen?',
     inhalt: texte.map((text) => el('p', { klasse: 'notiz' }, text)),
@@ -1417,16 +2296,61 @@ function frageZuordnen(schluessel, name, kategorie) {
   });
 }
 
+// Haken und Umfang, wenn beim Bearbeiten einer Buchung die Kategorie wechselt. «regel» ist null,
+// wenn nur diese Buchung wechseln soll.
+function neuerUmfang(buchung, bisher) {
+  const bereich = el('div', { klasse: 'stapel' });
+  const { einzeln, kette } = regelnFuer(zustand.daten, buchung);
+  const stand = { bereich, regel: null };
+  let gewaehlt = (kette ?? einzeln).schluessel;
+  let fuerAlle = true;
+  stand.zeichne = (gewechselt) => {
+    stand.regel = gewechselt && fuerAlle ? gewaehlt : null;
+    if (!gewechselt) return bereich.replaceChildren();
+    const pruefung = pruefeUmordnen(zustand.daten, gewaehlt, bisher);
+    const umfang = kette ? umfangAuswahl(kette, [einzeln], gewaehlt) : null;
+    umfang?.addEventListener('change', () => {
+      gewaehlt = umfang.value;
+      stand.zeichne(true);
+    });
+    return bereich.replaceChildren(
+      zeichneHaken('fueralle', 'Für alle Zahlungen an diese Stelle, auch künftige '
+        + `(${anzahlText(pruefung.anzahl, 'Buchung', 'Buchungen')})`, fuerAlle, (haken) => {
+        fuerAlle = haken;
+        stand.zeichne(true);
+      }),
+      ...(fuerAlle ? [
+        ...(umfang ? [beschriftet('Gilt für', umfang)] : []),
+        ...namenTexte(pruefung).map(leer),
+        ...(pruefung.sperrtAuszug ? [leer(AUSZUG_GESPERRT)] : []),
+      ] : []),
+    );
+  };
+  return stand;
+}
+
 function bearbeiteBuchung(buchung) {
   const art = auswahl([['ausgabe', 'Ausgabe'], ['einnahme', 'Einnahme']], buchung?.art ?? 'ausgabe');
   const haendler = eingabe({ value: buchung?.haendler ?? '' });
   const betrag = betragEingabe(buchung?.betrag);
   const datum = eingabe({ type: 'date', value: buchung?.datum ?? vorschlagsDatum() });
-  const kategorie = auswahl(alsPaare(KATEGORIEN), buchung?.kategorie ?? 'Sonstiges');
+  const bisher = kategorienJetzt().gueltig(buchung?.kategorie ?? 'Sonstiges');
+  const kategorie = kategorieAuswahl(kategorienJetzt().alle, bisher);
   const notiz = notizEingabe(buchung?.notiz ?? '');
+  const abo = buchung && findeRegelmaessige(zustand.daten, heute()).eintraege
+    .find((e) => e.bestaetigt && e.buchungen.some((b) => b.id === buchung.id));
+  const rhythmus = auswahl([['keine', 'Nein'], ...Object.entries(WIEDERHOLUNGEN).filter(([w]) => w !== 'keine')],
+    abo?.wiederholung ?? 'keine');
+  const rhythmusfeld = beschriftet('Kommt immer wieder', rhythmus);
+  rhythmusfeld.hidden = art.value !== 'ausgabe';
+  const umfang = buchung ? neuerUmfang(buchung, bisher) : null;
+  const passeAn = () => umfang?.zeichne(kategorie.value !== bisher && art.value === buchung.art);
+  kategorie.addEventListener('change', passeAn);
   art.addEventListener('change', () => {
     if (art.value === 'einnahme' && kategorie.value === 'Sonstiges') kategorie.value = 'Einkommen';
     else if (art.value === 'ausgabe' && kategorie.value === 'Einkommen') kategorie.value = 'Sonstiges';
+    rhythmusfeld.hidden = art.value !== 'ausgabe';
+    passeAn();
   });
   zeigeDialog({
     titel: buchung ? 'Buchung bearbeiten' : 'Buchung erfassen',
@@ -1437,6 +2361,8 @@ function bearbeiteBuchung(buchung) {
       beschriftet('Betrag in CHF', betrag),
       beschriftet('Datum', datum),
       beschriftet('Kategorie', kategorie, 'Umbuchungen zählen weder als Einnahme noch als Ausgabe.'),
+      ...(umfang ? [umfang.bereich] : []),
+      rhythmusfeld,
       beschriftet('Notiz', notiz),
     ],
     loeschen: buchung ? () => frage('Buchung löschen?', 'Die Buchung wird endgültig gelöscht.', 'Löschen',
@@ -1445,10 +2371,20 @@ function bearbeiteBuchung(buchung) {
         melde('Buchung gelöscht.');
       }) : null,
     beiOk: async () => {
-      const gespeichert = await aendere((daten, werk) => speichereBuchung(daten, {
-        art: art.value, haendler: haendler.value, betrag: betrag.value, datum: datum.value,
-        kategorie: kategorie.value, notiz: notiz.value,
-      }, buchung?.id, werk));
+      const gespeichert = await aendere((daten, werk) => {
+        if (umfang?.regel) ordneZu(daten, umfang.regel, kategorie.value, werk, bisher);
+        const satz = speichereBuchung(daten, {
+          art: art.value, haendler: haendler.value, betrag: betrag.value, datum: datum.value,
+          kategorie: kategorie.value, notiz: notiz.value,
+        }, buchung?.id, werk);
+        if (satz.art === 'ausgabe' && rhythmus.value !== (abo?.wiederholung ?? 'keine')) {
+          const eintrag = abo ?? { name: haendlerVon(satz), betrag: satz.betrag, datum: satz.datum };
+          bestaetige(daten, {
+            ...eintrag, wiederholung: rhythmus.value === 'keine' ? abo.wiederholung : rhythmus.value,
+          }, rhythmus.value === 'keine' ? 'nicht' : 'stimmt', werk);
+        }
+        return satz;
+      });
       melde(`Buchung vom ${formatDatum(gespeichert.datum)} gespeichert.`);
     },
   });
@@ -1459,7 +2395,7 @@ function bearbeiteBuchung(buchung) {
 function zeichneBudget() {
   const { daten, monat } = zustand;
   const { zeilen, verbleibend } = budgetStand(daten, monat);
-  const frei = AUSGABEKATEGORIEN.filter((k) => !zeilen.some((z) => z.kategorie === k));
+  const frei = kategorienJetzt().ausgaben.filter((k) => !zeilen.some((z) => z.kategorie === k));
   return [
     el('div', { klasse: 'zeile' },
       el('h1', {}, 'Budget'),
@@ -1476,7 +2412,7 @@ function zeichneBudget() {
       : leer(`Im ${formatMonat(monat)} ist noch kein Budget gesetzt.`),
     el('ul', { klasse: 'stapel raster' }, ...zeilen.map((z) => el('li', { klasse: 'karte eintrag' },
       el('div', { klasse: 'zeile' },
-        el('span', { klasse: 'name' }, z.kategorie),
+        el('span', { klasse: 'name' }, kategorieName(z.kategorie)),
         el('span', { klasse: 'betrag' }, formatBetrag(z.grenze))),
       balken(z.verbraucht, z.grenze, z.ueberschritten),
       el('p', { klasse: 'leise' }, `Verbraucht ${formatBetrag(z.verbraucht)}`),
@@ -1489,7 +2425,7 @@ function zeichneBudget() {
 
 function bearbeiteBudget(zeile, kategorien) {
   const { monat } = zustand;
-  const kategorie = auswahl(alsPaare(kategorien), kategorien[0]);
+  const kategorie = kategorieAuswahl(kategorien, kategorien[0]);
   kategorie.disabled = zeile !== null;
   const betrag = betragEingabe(zeile?.grenze);
   zeigeDialog({
@@ -1497,7 +2433,7 @@ function bearbeiteBudget(zeile, kategorien) {
     neu: !zeile,
     inhalt: [beschriftet('Kategorie', kategorie), beschriftet('Grenze in CHF', betrag)],
     loeschen: zeile ? () => frage('Budget löschen?',
-      `Das Budget ${zeile.kategorie} im ${formatMonat(monat)} wird gelöscht. Die Buchungen bleiben.`,
+      `Das Budget ${kategorieName(zeile.kategorie)} im ${formatMonat(monat)} wird gelöscht. Die Buchungen bleiben.`,
       'Löschen',
       async () => {
         await aendere((daten, werk) => loescheBudget(daten, zeile.id, werk));
@@ -1575,7 +2511,11 @@ async function uebernimmAuszug() {
     return ergebnis;
   });
   if (zustand.tresor !== tresor) return;
-  const vorschlaege = findeWiederkehrende(zustand.daten, auszug.bis, heute());
+  // Nur, was noch keine Antwort hat.
+  const unbeantwortet = findeRegelmaessige(zustand.daten, heute()).eintraege
+    .filter((e) => !e.bestaetigt && !e.rechnung).map((e) => e.name);
+  const vorschlaege = findeWiederkehrende(zustand.daten, auszug.bis, heute())
+    .filter((v) => unbeantwortet.includes(v.empfaenger));
   waehle({ ergebnis: { stand, vorschlaege }, ansicht: 'liste', suche: '', monat: monatVon(auszug.bis) });
 }
 
@@ -1680,7 +2620,18 @@ function zeichneHaendler(gruppe, zeichneNeu) {
     wahl.kategorien.set(schluessel, wert);
     zeichneNeu();
   };
-  const feld = auswahl(alsPaare(KATEGORIEN), kategorie);
+  const { zusammen, kette, namen, grund, fruehere } = gruppe;
+  const feld = kategorieAuswahl(kategorienJetzt().alle, kategorienJetzt().gueltig(kategorie));
+  const verbinde = (gemeinsam) => {
+    if (gemeinsam) {
+      wahl.getrennte.delete(kette);
+      wahl.kategorien.delete(schluessel);
+    } else {
+      wahl.getrennte.add(kette);
+      wahl.kategorien.delete(kette);
+    }
+    zeichneNeu();
+  };
   feld.name = `haendler ${schluessel}`;
   feld.addEventListener('change', () => setze(feld.value));
   const einzelne = el('details', { open: offene.has(schluessel) },
@@ -1697,7 +2648,11 @@ function zeichneHaendler(gruppe, zeichneNeu) {
   fuelle();
   einzelne.addEventListener('toggle', fuelle);
   return el('div', { klasse: 'karte stapel' },
-    beschriftet(gruppe.name, feld),
+    beschriftet(zusammen ? `alle ${gruppe.name}` : gruppe.name, feld, grund ? `Vorschlag: ${grund}` : ''),
+    zusammen ? leer(namen.join(', ')) : null,
+    kette ? zeichneHaken(`kette ${schluessel}`, 'Filialen zusammen zuordnen', zusammen, verbinde) : null,
+    fruehere.length && (unsicher || wahl.kategorien.has(schluessel)) && kategorie !== 'Sonstiges'
+      ? leer(`Dazu ${anzahlText(fruehere.length, 'frühere Buchung', 'frühere Buchungen')} aus Sonstiges.`) : null,
     unsicher ? el('div', { klasse: 'zeile' },
       el('span', { klasse: 'warnung' }, 'bitte prüfen'), knopf('Stimmt', () => setze(kategorie))) : null,
     einzelne);
@@ -1705,8 +2660,8 @@ function zeichneHaendler(gruppe, zeichneNeu) {
 
 function zeichnePosten(posten, zeichneNeu) {
   const { einzeln } = zustand.einlesen.wahl;
-  const feld = auswahl([['', 'Wie der Händler'], ...alsPaare(KATEGORIEN), [WEGLASSEN, 'Weglassen']],
-    einzeln.get(posten.id) ?? '');
+  const feld = kategorieAuswahl(kategorienJetzt().alle, einzeln.get(posten.id) ?? '',
+    [['', 'Wie der Händler']], [[WEGLASSEN, 'Weglassen']]);
   feld.name = `einzeln ${posten.id}`;
   feld.addEventListener('change', () => {
     if (feld.value) einzeln.set(posten.id, feld.value);
@@ -1724,30 +2679,30 @@ function zeichneErgebnisDesAuszugs({ stand, vorschlaege }) {
       + 'sich der Auszug als Ganzes zurücknehmen.'),
     ...(vorschlaege.length ? [
       el('h3', {}, 'Kommt jeden Monat vor'),
-      ...vorschlaege.map((v) => el('div', { klasse: 'zeile' },
-        el('span', {}, `${v.empfaenger}, ${formatBetrag(v.betrag)}`),
-        knopf('Als Rechnung anlegen', () => frageWiederkehrende(v)))),
+      ...vorschlaege.map((v) => el('p', {}, `${v.empfaenger}, ${formatBetrag(v.betrag)}`)),
+      leer('Im Assistenten bestätigst du einmal, dass es immer wieder kommt.'),
     ] : []),
-    el('div', { klasse: 'knoepfe' }, knopf('Schliessen', () => waehle({ ergebnis: null }))));
+    el('div', { klasse: 'knoepfe' },
+      vorschlaege.length ? knopf('Zum Assistenten', () => geheZu({ ansicht: 'assistent', ergebnis: null })) : null,
+      knopf('Schliessen', () => waehle({ ergebnis: null }))));
 }
 
-function frageWiederkehrende({ empfaenger, betrag, faellig, kategorie, wiederholung = 'monatlich' }) {
-  const rhythmus = WIEDERHOLUNGEN[wiederholung];
+// Ändert eine gelernte Regel. Was bisher nach ihr zugeordnet war, wechselt mit.
+function bearbeiteRegel({ id, haendler, kategorie }) {
+  const bisher = kategorienJetzt().gueltig(kategorie);
+  const pruefung = pruefeUmordnen(zustand.daten, id, bisher);
+  const feld = kategorieAuswahl(kategorienJetzt().alle, bisher);
   zeigeDialog({
-    titel: `${rhythmus}e Rechnung anlegen?`,
-    inhalt: [el('p', {}, `${empfaenger}, ${formatBetrag(betrag)}, ${rhythmus.toLowerCase()} ab ${formatDatum(faellig)}.`)],
-    ok: 'Anlegen',
+    titel: `Regel ${istKettenregel(id) ? 'alle ' : ''}${haendler} ändern`,
+    inhalt: [
+      beschriftet('Kategorie', feld),
+      el('p', {}, `${anzahlText(pruefung.anzahl, 'Buchung', 'Buchungen')} aus ${kategorieName(bisher)} und `
+        + 'Sonstiges wechseln mit. Anders zugeordnete bleiben.'),
+      ...namenTexte(pruefung).map(leer),
+      ...(pruefung.sperrtAuszug ? [leer(AUSZUG_GESPERRT)] : []),
+    ],
     beiOk: async () => {
-      await aendere((daten, werk) => speichereRechnung(daten, {
-        empfaenger, betrag: betragFuerEingabe(betrag), faellig, kategorie, notiz: '', wiederholung,
-      }, null, werk));
-      const { ergebnis } = zustand;
-      if (!ergebnis) return;
-      // Derselbe Vorschlag kann nach dem Einlesen und im Assistenten stehen.
-      const schluessel = (name) => schluesselVon(ohneEndnummern(name));
-      const vorschlaege = ergebnis.vorschlaege.filter((v) => (
-        v.betrag !== betrag || schluessel(v.empfaenger) !== schluessel(empfaenger)));
-      waehle({ ergebnis: { ...ergebnis, vorschlaege } });
+      if (feld.value !== bisher) await aendere((daten, werk) => ordneZu(daten, id, feld.value, werk, bisher));
     },
   });
 }
@@ -1773,12 +2728,68 @@ function zeichneAuszugVerwaltung() {
       el('summary', {}, `Gelernte Kategorien (${zuordnungen.length})`),
       leer('Löschen ändert bestehende Buchungen nicht.'),
       ...zuordnungen.map((z) => el('div', { klasse: 'zeile' },
-        el('span', {}, `${z.haendler} (${z.art === 'einnahme' ? 'Einnahme' : 'Ausgabe'}): ${z.kategorie}`),
-        knopf('Löschen', () => versuche(() => aendere((daten, werk) => loescheZuordnung(daten, z.id, werk))))))),
+        el('span', {}, `${istKettenregel(z.id) ? 'alle ' : ''}${z.haendler} `
+          + `(${z.art === 'einnahme' ? 'Einnahme' : 'Ausgabe'}): ${kategorieName(z.kategorie)}`),
+        el('span', { klasse: 'knoepfe' },
+          knopf('Ändern', () => bearbeiteRegel(z)),
+          knopf('Löschen', () => versuche(() => aendere((daten, werk) => loescheZuordnung(daten, z.id, werk)))))))),
   ].filter(Boolean);
 }
 
 // ---------- Mehr ----------
+
+// Ohne «id» entsteht eine neue Kategorie.
+function bearbeiteKategorie(id) {
+  const name = eingabe({ type: 'text', maxLength: 40, value: id ? kategorieName(id) : '' });
+  zeigeDialog({
+    titel: id ? 'Kategorie umbenennen' : 'Neue Kategorie',
+    inhalt: [beschriftet('Name', name)],
+    beiOk: async () => { await aendere((daten, werk) => speichereKategorie(daten, name.value, id, werk)); },
+  });
+}
+
+function frageKategorieLoeschen(id) {
+  const zahl = zaehleKategorie(zustand.daten, id);
+  const ziel = kategorieAuswahl(kategorienJetzt().ausgaben.filter((k) => k !== id), 'Sonstiges');
+  zeigeDialog({
+    titel: `Kategorie ${kategorieName(id)} löschen?`,
+    inhalt: [
+      el('p', {}, `${anzahlText(zahl.buchungen, 'Buchung', 'Buchungen')}, `
+        + `${anzahlText(zahl.rechnungen, 'Rechnung', 'Rechnungen')} und `
+        + `${anzahlText(zahl.zuordnungen, 'gelernte Zuordnung', 'gelernte Zuordnungen')} wechseln in die `
+        + `Zielkategorie. ${anzahlText(zahl.budgets, 'Budget', 'Budgets')} dieser Kategorie werden entfernt.`),
+      beschriftet('Zielkategorie', ziel),
+    ],
+    ok: 'Löschen',
+    gefahr: true,
+    beiOk: async () => { await aendere((daten, werk) => loescheKategorie(daten, id, ziel.value, werk)); },
+  });
+}
+
+function zeichneKategorien() {
+  return el('section', { klasse: 'karte stapel' },
+    el('h2', {}, 'Kategorien'),
+    el('div', { klasse: 'knoepfe' }, knopf('Neue Kategorie', () => bearbeiteKategorie(null))),
+    el('details', {},
+      el('summary', {}, 'Umbenennen oder löschen'),
+      ...kategorienJetzt().alle.filter((id) => !FESTE_KATEGORIEN.includes(id)).map((id) => el('div', { klasse: 'eintrag' },
+        el('p', { klasse: 'name' }, kategorieName(id)),
+        el('div', { klasse: 'knoepfe' },
+          knopf('Umbenennen', () => bearbeiteKategorie(id)),
+          knopf('Löschen', () => frageKategorieLoeschen(id)))))));
+}
+
+function zeichneVorlaufzeit() {
+  const tage = auswahl(Array.from({ length: VORLAUF_HOECHSTENS + 1 }, (_, i) => (
+    [String(i), i === 0 ? 'Am Tag der Fälligkeit' : `${anzahlText(i, 'Tag', 'Tage')} vorher`]
+  )), String(vorlaufzeit(zustand.daten)));
+  tage.addEventListener('change', () => versuche(() => aendere((daten, werk) => (
+    setzeVorlaufzeit(daten, Number(tage.value), werk)))));
+  return el('section', { klasse: 'karte stapel' },
+    el('h2', {}, 'Erinnern'),
+    beschriftet('Vorlaufzeit', tage, 'Ab dann steht eine offene Rechnung zuoberst in der Übersicht. Gilt auch '
+      + 'für neue Kalendereinträge und auf allen Geräten.'));
+}
 
 function zeichneMehr() {
   const { farbe, letzteSicherung } = zustand.daten.einstellungen;
@@ -1788,6 +2799,7 @@ function zeichneMehr() {
   return [
     el('h1', {}, 'Mehr'),
     el('div', { klasse: 'spalten' },
+      zeichneKategorien(),
       el('section', { klasse: 'karte stapel' },
         el('h2', {}, 'Sicherung'),
         el('p', { klasse: letzteSicherung ? '' : 'warnung' }, letzteSicherung
@@ -1800,6 +2812,9 @@ function zeichneMehr() {
           knopf('Sicherung einlesen', zeigeEinlesen))),
       el('section', { klasse: 'karte stapel' }, ...zeichneAbgleich()),
       el('section', { klasse: 'karte stapel' }, ...zeichneAuszugVerwaltung()),
+      zeichneVorlaufzeit(),
+      zeichneKiEinstellung(),
+      zeichneGmailEinstellung(),
       el('section', { klasse: 'karte stapel' },
         el('h2', {}, 'Darstellung'),
         umschalter('Darstellung', [['auto', 'Automatisch'], ['hell', 'Hell'], ['dunkel', 'Dunkel']],
@@ -2011,9 +3026,11 @@ function starte() {
 }
 
 // Nur für die Prüfseite: zeigt den Sperrbildschirm mit einer Testdatenbank und einem nachgestellten
-// Netz. In der laufenden App geht das nicht. Ergibt die Funktion zum Sperren.
-export function richtePruefungEin(testSpeicher, testNetz) {
+// Netz, auf Wunsch auch mit einer festen Uhr. In der laufenden App geht das nicht. Ergibt die
+// Funktion zum Sperren.
+export function richtePruefungEin(testSpeicher, testNetz, testUhr = ECHTE_UHR) {
   if (gestartet) throw new Error('Die App läuft schon.');
+  uhr = testUhr;
   speicher = testSpeicher;
   netz = testNetz;
   leereZustand();

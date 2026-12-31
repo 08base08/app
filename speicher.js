@@ -1,9 +1,10 @@
-// Zahlzeit-Fassung 5
+// Zahlzeit-Fassung 8
 // Ablage des verschlüsselten Pakets in der IndexedDB. Sieht nie Klartext.
 //
 // Neben dem Paket mit den Finanzdaten gibt es weitere verschlüsselte Einträge:
-// «zugang» (Angaben zum Abgleich), «basis» (letzter gemeinsamer Stand der Geräte) und
-// «ersetzt» (der auf dem Sperrbildschirm ersetzte Bestand).
+// «zugang» (Angaben zum Abgleich), «basis» (letzter gemeinsamer Stand der Geräte),
+// «ersetzt» (der auf dem Sperrbildschirm ersetzte Bestand), «ki» (Schlüssel von Anthropic) und
+// «gmail» (Client-ID von Google).
 
 const ABLAGE = 'tresor';
 const EINTRAG = 'paket';
