@@ -1,4 +1,4 @@
-// Zahlzeit-Fassung 9
+// Zahlzeit-Fassung 10
 // Führt zwei Datenbestände zusammen, ohne Netz, Uhr und Seite.
 //
 // Je Eintrag gilt die neuere Änderung. Das Ergebnis ist jedem Ausgangsbestand überlegen:
@@ -295,7 +295,7 @@ function bezeichnung(art, satz, name) {
 function sammleKonflikte(seiten, basis, kategorien, hinweise) {
   const { name } = kategorienVon({ kategorien: [...kategorien.values()] });
   const zahlungen = new Set();
-  for (const art of LISTEN.filter((l) => !['auszuege', 'mails'].includes(l))) {
+  for (const art of LISTEN.filter((l) => !['auszuege', 'mails', 'vorschlaege'].includes(l))) {
     const frueher = nachId(basis?.[art] ?? []);
     for (const [id, a] of seiten[0][art]) {
       const b = seiten[1][art].get(id);
@@ -332,8 +332,8 @@ export function fuehreZusammen(a, b, basis = null, bekannte = null) {
   verbindeZahlungen(seiten, rechnungen, buchungen, hinweise);
   const budgets = verbindeBudgets(seiten, kategorien, hinweise);
   // Sie haben auf beiden Geräten dieselbe Kennung, darum genügt die neuere Änderung.
-  const [zuordnungen, auszuege, bestaetigungen, vorgaben, mails] = [
-    'zuordnungen', 'auszuege', 'bestaetigungen', 'vorgaben', 'mails',
+  const [zuordnungen, auszuege, bestaetigungen, vorgaben, mails, vorschlaege] = [
+    'zuordnungen', 'auszuege', 'bestaetigungen', 'vorgaben', 'mails', 'vorschlaege',
   ].map((art) => neuere(seiten[0][art], seiten[1][art]));
   const daten = gemeinsam({
     ersetztAm: (ersetzt > 0 ? a : b).ersetztAm,
@@ -346,6 +346,7 @@ export function fuehreZusammen(a, b, basis = null, bekannte = null) {
     bestaetigungen: [...bestaetigungen.values()],
     vorgaben: [...vorgaben.values()],
     mails: [...mails.values()],
+    vorschlaege: [...vorschlaege.values()],
   });
   return { daten, konflikte: [...hinweise].sort(ordne) };
 }

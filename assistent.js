@@ -1,11 +1,12 @@
-// Zahlzeit-Fassung 9
+// Zahlzeit-Fassung 10
 // Rechnet für den Assistenten: Was fällt auf, was kommt immer wieder, was ist nicht zugeordnet?
 // Reine Funktionen wie in «rechnen.js»: Daten, Monat, «heute» und Zeitpunkt werden übergeben.
 // Das Ergebnis wird immer neu gerechnet und nie gespeichert. Daten ändern nur «ordneZu» und
 // «bestaetige», auf ausdrücklichen Wunsch des Benutzers.
 
 import {
-  EingabeFehler, OHNE_ZUORDNUNG, UMBUCHUNG, aktive, auswertung, faelligkeit, formatAnteil, hinzufuegen,
+  EingabeFehler, OHNE_ZUORDNUNG, UMBUCHUNG, aktive, auswertung, entfernen, faelligkeit, formatAnteil,
+  hinzufuegen,
   kategorienVon, monatVon, monatsStand, neusteZuerst, plusMonate, plusTage, reihenKennung, summe, zeitNach,
 } from './rechnen.js';
 import {
@@ -367,14 +368,20 @@ export function statistik(daten, monat, anzahl, heute) {
 // ---------- Noch nicht zugeordnet ----------
 
 // Ausgaben aus Rechnungen zählen beim Anteil mit. Zuordnen lassen sie sich nur in der Rechnung.
-// «zusatz» sind Vorschläge der KI je Kennung. Sie gelten nur, wo es keinen eigenen Vorschlag gibt.
-export function nichtZugeordnete(daten, monat, zusatz = new Map()) {
+// Merkt sich Vorschläge der KI, eine Map von der Kennung einer Regel zur Kategorie.
+export function merkeVorschlaege(daten, neue, werk) {
+  for (const [regel, kategorie] of neue) hinzufuegen(daten.vorschlaege, { kategorie }, werk, regel);
+}
+
+// Vorschläge der KI gelten nur, wo es keinen eigenen Vorschlag gibt.
+export function nichtZugeordnete(daten, monat) {
   const ausgaben = ausgabenIn(daten, zwoelfMonate(monat));
   const { gueltig } = kategorienVon(daten);
   const buchungen = ausgaben.filter((b) => gueltig(b.kategorie) === OHNE_ZUORDNUNG);
   const [gesamt, betrag] = [summe(ausgaben), summe(buchungen)];
   const regeln = neueRegeln(daten);
   const ziele = zielkategorien(daten);
+  const zusatz = new Map(aktive(daten.vorschlaege).map((v) => [v.id, v.kategorie]));
   const zusaetzlich = (schluessel) => (ziele.includes(zusatz.get(schluessel))
     ? { kategorie: zusatz.get(schluessel), grund: 'von der KI, bitte prüfen' } : null);
   const zuzuordnen = (b) => b.art === 'ausgabe' && !b.rechnungId && gueltig(b.kategorie) === OHNE_ZUORDNUNG;
@@ -468,6 +475,7 @@ export function ordneZu(daten, regel, kategorie, werk, bisher = OHNE_ZUORDNUNG, 
   }
   const art = regel.split('/').at(istKettenregel(regel) ? 1 : 0);
   hinzufuegen(daten.zuordnungen, { art, haendler: anzeige, kategorie }, werk, regel);
+  if (aktive(daten.vorschlaege).some((v) => v.id === regel)) entfernen(daten.vorschlaege, regel, werk);
   return buchungen.length;
 }
 

@@ -1,4 +1,4 @@
-// Zahlzeit-Fassung 9
+// Zahlzeit-Fassung 10
 // Fragen an die KI von Anthropic und Kategorien für Händler in «Sonstiges». Bei einer Frage gehen
 // nur Summen hinaus, für die Kategorien nur Namen von Händlern und Kategorien, nie Beträge.
 // Der Netzzugriff «netz» wird übergeben, die Prüfseite stellt Anthropic damit nach.
@@ -45,6 +45,12 @@ const MELDUNGEN = {
   abgelehnt: 'Die KI beantwortet diese Frage nicht. Bitte anders fragen.',
   zuLang: 'Die KI wurde nicht fertig, bevor die erlaubte Länge erreicht war. Bitte einfacher fragen.',
   unvollstaendig: 'Die Vorschläge der KI kamen nicht vollständig an. Bitte nochmals versuchen.',
+  claudeFehlt: 'Claude Code ist auf diesem Computer nicht installiert.',
+  claudeAnmeldung: 'Claude Code ist nicht angemeldet. Bitte in PowerShell «claude auth login» ausführen und mit dem Claude-Konto anmelden.',
+  claudeLimit: 'Das Nutzungslimit deines Claude-Abos ist erreicht. Bitte später nochmals versuchen.',
+  claude: 'Claude Code hat nicht geantwortet. Bitte später nochmals versuchen.',
+  computer: 'Zahlzeit auf dem Computer antwortet nicht. Bitte das Fenster von Zahlzeit schliessen und Start.bat neu starten.',
+  besetzt: 'Es läuft schon eine Anfrage. Bitte kurz warten.',
   antwort: 'Die Antwort von Anthropic war nicht lesbar.',
   abgebrochen: 'Abgebrochen. Anthropic kann die Frage trotzdem verrechnen.',
   frist: 'Keine Antwort innert 120 Sekunden, darum abgebrochen. Anthropic kann die Frage trotzdem verrechnen.',
@@ -168,6 +174,12 @@ export function stelleZuordnungZusammen(daten, haendler) {
   };
 }
 
+// Dasselbe für Claude Code am Computer. Anweisung und Form der Antwort stehen in start.py.
+export function stelleEinstufungZusammen(daten, haendler) {
+  if (!haendler.length) throw new EingabeFehler('Bitte mindestens einen Händler wählen.');
+  return { kategorien: [...kiKategorien(daten).keys()], haendler: haendler.map((h) => h.name) };
+}
+
 // Ergibt die Kategorie je Kennung. Unbekannte Nummern und Kategorien fallen weg.
 export function leseZuordnung(daten, haendler, { letzterText, abgeschnitten }) {
   let zeilen = null;
@@ -223,8 +235,9 @@ function leseAntwort(antwort) {
   return { text, letzterText: texte.at(-1), abgeschnitten, kosten: ungefaehreKosten(antwort.usage) };
 }
 
-// Sendet genau einmal, auch nach einem Fehler nie von selbst nochmals.
-export async function frageKi(schluessel, koerper, netz, signal) {
+// Sendet genau einmal, auch nach einem Fehler nie von selbst nochmals. «inhalt» ist null, wenn die
+// Antwort unlesbar ist.
+async function sende(adresse, headers, koerper, netz, signal, keineVerbindung) {
   const pruefeAbbruch = () => {
     if (signal?.aborted) throw new KiFehler(signal.reason === ZU_LANGE ? 'frist' : 'abgebrochen');
   };
@@ -232,15 +245,9 @@ export async function frageKi(schluessel, koerper, netz, signal) {
   let antwort;
   let text;
   try {
-    antwort = await netz(ADRESSE, {
+    antwort = await netz(adresse, {
       method: 'POST',
-      headers: {
-        'content-type': 'application/json',
-        'x-api-key': schluessel,
-        'anthropic-version': '2026-10-21',
-        'anthropic-beta': 'server-side-fallback-2026-07-01',
-        'anthropic-dangerous-direct-browser-access': 'true',
-      },
+      headers: { 'content-type': 'application/json', ...headers },
       body: JSON.stringify(koerper),
       cache: 'no-store',
       credentials: 'omit',
@@ -251,7 +258,7 @@ export async function frageKi(schluessel, koerper, netz, signal) {
     text = await antwort.text();
   } catch {
     pruefeAbbruch();
-    throw new KiFehler('offline');
+    throw new KiFehler(keineVerbindung);
   }
   pruefeAbbruch();
   let inhalt = null;
@@ -260,6 +267,24 @@ export async function frageKi(schluessel, koerper, netz, signal) {
   } catch {
     // Unlesbar: Der Status oder «leseAntwort» ergibt die Meldung.
   }
+  return { antwort, inhalt, text };
+}
+
+export async function frageKi(schluessel, koerper, netz, signal) {
+  const { antwort, inhalt } = await sende(ADRESSE, {
+    'x-api-key': schluessel,
+    'anthropic-version': '2026-10-21',
+    'anthropic-beta': 'server-side-fallback-2026-07-01',
+    'anthropic-dangerous-direct-browser-access': 'true',
+  }, koerper, netz, signal, 'offline');
   if (!antwort.ok) throw fehlerZu(antwort.status, inhalt);
   return leseAntwort(inhalt);
+}
+
+// Fragt über start.py das Claude Code auf diesem Computer. Zählt zum Claude-Abo, ohne Schlüssel.
+export async function frageClaude(koerper, netz, signal) {
+  const { antwort, inhalt, text } = await sende('einstufen', {}, koerper, netz, signal, 'computer');
+  // Ohne «art» antwortet ein älteres start.py, das noch läuft.
+  if (!antwort.ok) throw new KiFehler(Object.hasOwn(MELDUNGEN, inhalt?.art) ? inhalt.art : 'computer');
+  return { letzterText: text, abgeschnitten: false, kosten: null };
 }

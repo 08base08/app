@@ -1,4 +1,4 @@
-// Zahlzeit-Fassung 9
+// Zahlzeit-Fassung 10
 // Anzeige, Eingaben und Sperren von Zahlzeit.
 // Eingaben des Benutzers gelangen nur als Text auf die Seite, siehe «el».
 
@@ -27,15 +27,15 @@ import {
 } from './qrrechnung.js';
 import { liesRechnung } from './einlesen.js';
 import {
-  bestaetige, erwarteteZahlungen, findeRegelmaessige, nichtZugeordnete, ordneUm, ordneZu,
+  bestaetige, erwarteteZahlungen, findeRegelmaessige, merkeVorschlaege, nichtZugeordnete, ordneUm, ordneZu,
   pruefeUmordnen, regelnFuer, statistik, uebernehmeVorschlaege, vergleiche, verlauf, zielkategorien,
 } from './assistent.js';
 import {
   AbgleichFehler, gleicheAb, leseZugang, neuesGithub, oeffneOnline, waehleStand,
 } from './abgleich.js';
 import {
-  FRAGE_HOECHSTENS, HAENDLER_JE_ANFRAGE, KI_FRIST_MS, KiFehler, ZU_LANGE, frageKi, leseKiSchluessel,
-  leseZuordnung, stelleFrageZusammen, stelleZuordnungZusammen, vielleichtPerson, vorschauTeile,
+  FRAGE_HOECHSTENS, HAENDLER_JE_ANFRAGE, KI_FRIST_MS, KiFehler, ZU_LANGE, frageClaude, frageKi,
+  leseKiSchluessel, leseZuordnung, stelleEinstufungZusammen, stelleFrageZusammen, stelleZuordnungZusammen, vielleichtPerson, vorschauTeile,
 } from './ki.js';
 import {
   ANMELDEFRIST_MS, GmailFehler, KANAL, anmeldeAdresse, ladeAnhang, leseClientId, leseRueckkehr,
@@ -64,6 +64,8 @@ const ECHTE_UHR = () => new Date();
 let uhr = ECHTE_UHR;
 let speicher = neuerSpeicher('zahlzeit');
 let netz = (adresse, optionen) => fetch(adresse, optionen);
+// Am Computer stuft Claude Code über das Claude-Abo ein, sonst braucht es einen Schlüssel.
+let ueberAbo = AM_COMPUTER;
 let gestartet = false;
 const warteschlange = neueWarteschlange();
 const zustand = {};
@@ -98,8 +100,8 @@ function leeresGmail() {
 function leereKi() {
   return {
     text: '', abbruch: null, antwort: null, fehler: null,
-    // «ordnet» heisst: Die laufende Anfrage holt Kategorien. «vorschlaege» sind sie je Kennung.
-    ordnet: false, ordnungsFehler: null, ergebnis: null, vorschlaege: new Map(),
+    // «ordnet» heisst: Die laufende Anfrage holt Kategorien.
+    ordnet: false, ordnungsFehler: null, ergebnis: null,
   };
 }
 
@@ -899,6 +901,13 @@ function zeigeFrageVorschau() {
   });
 }
 
+async function frageMitSchluessel(koerper, tresor, signal) {
+  // Erst jetzt gelesen: Ein anderes Fenster kann die KI ausgeschaltet haben.
+  const schluessel = await liesKiSchluessel(tresor);
+  if (!schluessel) throw new KiFehler('aus');
+  return frageKi(schluessel, koerper, netz, signal);
+}
+
 // Eine Anfrage nach der andern. «verwerte» macht aus der Antwort den neuen Stand.
 async function sendeAnKi(koerper, ordnet, verwerte) {
   if (zustand.ki.abbruch) return;
@@ -915,10 +924,9 @@ async function sendeAnKi(koerper, ordnet, verwerte) {
   Object.assign(zustand.ki, { abbruch, ordnet, [fehlerfeld]: null, [ordnet ? 'ergebnis' : 'antwort']: null });
   zeigeKi();
   try {
-    // Erst jetzt gelesen: Ein anderes Fenster kann die KI ausgeschaltet haben.
-    const schluessel = await liesKiSchluessel(tresor);
-    if (!schluessel) throw new KiFehler('aus');
-    setze(verwerte(await frageKi(schluessel, koerper, netz, abbruch.signal)));
+    const antwort = await (ordnet && ueberAbo
+      ? frageClaude(koerper, netz, abbruch.signal) : frageMitSchluessel(koerper, tresor, abbruch.signal));
+    if (zustand.ki.abbruch === abbruch) setze(await verwerte(antwort));
   } catch (fehler) {
     setze({ [fehlerfeld]: fehler });
   } finally {
@@ -943,7 +951,8 @@ function frageKiZuordnung(haendler) {
     ok: 'Vorschläge holen',
     inhalt: [
       el('p', {}, 'An Anthropic in den USA gehen nur die gewählten Namen und die Namen deiner Kategorien, keine '
-        + 'Beträge, Daten oder Notizen. Das kostet über dein Anthropic-Konto.'),
+        + `Beträge, Daten oder Notizen. ${ueberAbo
+          ? 'Das zählt zum Nutzungslimit deines Claude-Abos.' : 'Das kostet über dein Anthropic-Konto.'}`),
       el('p', {}, 'Nimm den Haken bei Privatpersonen weg. Namen mit Komma sind darum schon abgewählt.'),
       ...(haendler.length > angefragt.length
         ? [leer(`Die ${HAENDLER_JE_ANFRAGE} grössten von ${haendler.length}, der Rest beim nächsten Mal.`)] : []),
@@ -952,13 +961,11 @@ function frageKiZuordnung(haendler) {
     ],
     beiOk: () => {
       const gesendete = angefragt.filter((h) => gewaehlte.has(h));
-      const koerper = stelleZuordnungZusammen(zustand.daten, gesendete);
-      sendeAnKi(koerper, true, (antwort) => {
+      const koerper = (ueberAbo ? stelleEinstufungZusammen : stelleZuordnungZusammen)(zustand.daten, gesendete);
+      sendeAnKi(koerper, true, async (antwort) => {
         const neue = leseZuordnung(zustand.daten, gesendete, antwort);
-        return {
-          vorschlaege: new Map([...zustand.ki.vorschlaege, ...neue]),
-          ergebnis: { gefunden: neue.size, gefragt: gesendete.length, kosten: antwort.kosten },
-        };
+        if (neue.size) await aendere((daten, werk) => merkeVorschlaege(daten, neue, werk));
+        return { ergebnis: { gefunden: neue.size, gefragt: gesendete.length, kosten: antwort.kosten } };
       });
     },
   });
@@ -967,13 +974,14 @@ function frageKiZuordnung(haendler) {
 // Der Teil «Noch nicht zugeordnet» im Assistenten, samt Vorschlägen der KI.
 function zeichneZuordnen() {
   return el('section', { klasse: 'stapel zuordnen' }, el('h2', {}, 'Noch nicht zugeordnet'),
-    ...zeichneNichtZugeordnete(nichtZugeordnete(zustand.daten, zustand.monat, zustand.ki.vorschlaege)));
+    ...zeichneNichtZugeordnete(nichtZugeordnete(zustand.daten, zustand.monat)));
 }
 
 function zeichneKiZuordnung(ohneVorschlag) {
   const { abbruch, ordnet, ordnungsFehler, ergebnis } = zustand.ki;
-  if (!zustand.kiEin) {
-    return ohneVorschlag.length ? [leer('Die KI kann für diese Händler Kategorien vorschlagen, du bestätigst nur noch.'),
+  if (!zustand.kiEin && !ueberAbo) {
+    return ohneVorschlag.length ? [leer('Die KI kann für diese Händler Kategorien vorschlagen, du bestätigst nur noch. '
+      + 'Am Computer geht das ohne Schlüssel über dein Claude-Abo, die Vorschläge kommen mit dem Abgleich hierher.'),
       el('div', { klasse: 'knoepfe' }, knopf('KI einrichten', richteKiEin))] : [];
   }
   if (abbruch && ordnet) {
@@ -982,7 +990,7 @@ function zeichneKiZuordnung(ohneVorschlag) {
   }
   return [
     ergebnis ? el('p', { role: 'status' }, `Die KI hat für ${ergebnis.gefunden} von ${ergebnis.gefragt} Händlern einen `
-      + `Vorschlag. Gespeichert wird erst, was du bestätigst. ${kostenText(ergebnis.kosten)}`) : null,
+      + `Vorschlag. Zugeordnet wird erst, was du bestätigst.${ueberAbo ? '' : ` ${kostenText(ergebnis.kosten)}`}`) : null,
     ordnungsFehler ? kiFehlerText(ordnungsFehler) : null,
     ohneVorschlag.length && !abbruch ? el('div', { klasse: 'knoepfe' },
       knopf('KI-Vorschläge holen', () => frageKiZuordnung(ohneVorschlag))) : null,
@@ -2749,6 +2757,7 @@ function zeichnePosten(posten, zeichneNeu) {
 }
 
 function zeichneErgebnisDesAuszugs({ stand, vorschlaege }) {
+  const offene = nichtZugeordnete(zustand.daten, zustand.monat).ohneVorschlag;
   return el('section', { klasse: 'karte stapel' },
     el('h2', {}, 'Kontoauszug gespeichert'),
     ...zeichneSummen(stand),
@@ -2760,6 +2769,10 @@ function zeichneErgebnisDesAuszugs({ stand, vorschlaege }) {
       leer('Im Assistenten bestätigst du einmal, dass es immer wieder kommt.'),
     ] : []),
     el('div', { klasse: 'knoepfe' },
+      offene.length && (ueberAbo || zustand.kiEin) ? knopf('KI-Vorschläge holen', () => {
+        geheZu({ ansicht: 'assistent', ergebnis: null });
+        frageKiZuordnung(offene);
+      }, 'haupt') : null,
       vorschlaege.length ? knopf('Zum Assistenten', () => geheZu({ ansicht: 'assistent', ergebnis: null })) : null,
       knopf('Schliessen', () => waehle({ ergebnis: null }))));
 }
@@ -3105,11 +3118,12 @@ function starte() {
 // Nur für die Prüfseite: zeigt den Sperrbildschirm mit einer Testdatenbank und einem nachgestellten
 // Netz, auf Wunsch auch mit einer festen Uhr. In der laufenden App geht das nicht. Ergibt die
 // Funktion zum Sperren.
-export function richtePruefungEin(testSpeicher, testNetz, testUhr = ECHTE_UHR) {
+export function richtePruefungEin(testSpeicher, testNetz, testUhr = ECHTE_UHR, testAbo = false) {
   if (gestartet) throw new Error('Die App läuft schon.');
   uhr = testUhr;
   speicher = testSpeicher;
   netz = testNetz;
+  ueberAbo = testAbo;
   leereZustand();
   zeigeSperrbildschirm();
   return sperre;

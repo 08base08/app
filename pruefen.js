@@ -1,4 +1,4 @@
-// Zahlzeit-Fassung 9
+// Zahlzeit-Fassung 10
 // Rechnet die Punkte unter «Fertig, wenn» im Browser nach, mit erfundenen Daten.
 // Gespeichert wird nur in einer eigenen Testdatenbank, die danach gelöscht wird.
 
@@ -32,7 +32,7 @@ import {
   gitSha,gleicheAb, leseZugang, neuesGithub, oeffneOnline, waehleStand,
 } from './abgleich.js';
 import {
-  KiFehler, ZU_LANGE, frageKi, leseZuordnung, stelleFrageZusammen, stelleZuordnungZusammen, ungefaehreKosten,
+  KiFehler, ZU_LANGE, frageClaude, frageKi, leseZuordnung, stelleFrageZusammen, stelleZuordnungZusammen, ungefaehreKosten,
 } from './ki.js';
 import {
   ANMELDEFRIST_MS, KANAL, anmeldeAdresse, ladeAnhang, leseClientId, leseRueckkehr, mailKennung, neuerState,
@@ -1071,7 +1071,7 @@ async function warteBis(was, bedingung) {
 }
 
 // Bedient die echte App wie ein Benutzer, mit Testdatenbank und nachgestelltem GitHub.
-async function mitApp(github, { daten, zugang, basis, uhr }, arbeit) {
+async function mitApp(github, { daten, zugang, basis, uhr, abo }, arbeit) {
   const speicher = neuerSpeicher('zahlzeit-pruefung');
   await speicher.loesche();
   const tresor = await neuerTresor(PASSWORT);
@@ -1119,7 +1119,7 @@ async function mitApp(github, { daten, zugang, basis, uhr }, arbeit) {
     await warteBis('Entsperren', app.text);
     app.klicke('Mehr');
   };
-  app.sperre = richtePruefungEin(speicher, github.netz, uhr);
+  app.sperre = richtePruefungEin(speicher, github.netz, uhr, abo);
   try {
     await app.entsperre();
     await arbeit(app);
@@ -2713,7 +2713,69 @@ async function pruefeAppMitKiZuordnung() {
     await warteBis('KI eingeschaltet', () => app.finde('Ausschalten'));
     app.klicke('Buchungen');
     app.klicke('Assistent');
-    gleich('App: Nach dem Sperren sind die Vorschläge weg', Boolean(app.finde('Alle Vorschläge übernehmen')), false);
+    gleich('App: Unbestätigte Vorschläge bleiben auch nach dem Sperren', Boolean(app.finde('Alle Vorschläge übernehmen')), true);
+  });
+}
+
+// ---------- Einstufen am Computer über das Claude-Abo ----------
+
+async function pruefeAppMitAbo() {
+  for (const [was, antworte, art] of [
+    ['Abo-Limit', () => alsAntwort({ art: 'claudeLimit' }, 502), 'claudeLimit'],
+    ['nicht angemeldet', () => alsAntwort({ art: 'claudeAnmeldung' }, 502), 'claudeAnmeldung'],
+    ['älteres Startprogramm', () => new Response('Nein', { status: 405 }), 'computer'],
+    ['unbekannte Art', () => alsAntwort({ art: 'toString' }, 502), 'computer'],
+    ['Startprogramm beendet', ohneNetz, 'computer'],
+  ]) {
+    const fehler = await frageClaude({}, async () => antworte()).catch((f) => f);
+    gleich(`Claude-Abo: Meldung bei: ${was}`, [fehler.art, Boolean(fehler.message)], [art, true]);
+  }
+
+  const daten = zuordnungsDaten();
+  const github = neuesTestGithub();
+  const anfragen = [];
+  const netzGithub = github.netz;
+  github.netz = async (adresse, optionen) => {
+    if (adresse !== 'einstufen') return netzGithub(adresse, optionen);
+    anfragen.push(optionen);
+    return alsAntwort({ zuordnungen: [{ nummer: 1, kategorie: 'Lebensmittel' }, { nummer: 2, kategorie: 'Shopping' }] });
+  };
+  const uhr = () => new Date(2027, 5, 10, 10, 0);
+  await mitApp(github, { daten, zugang: testZugang(true), basis: daten, uhr, abo: true }, async (app) => {
+    const bestand = async () => pruefeDaten(await entschluessle(app.tresor, await app.speicher.lies()));
+    app.klicke('Buchungen');
+    app.klicke('Assistent');
+    app.klicke('KI-Vorschläge holen');
+    gleich('App: Mit dem Abo ohne Schlüssel, die Rückfrage nennt das Limit',
+      [app.dialog.textContent.includes('Nutzungslimit deines Claude-Abos'), anfragen.length], [true, 0]);
+    app.bestaetige();
+    await app.dialogZu();
+    await warteBis('Vorschläge', () => app.finde('Alle Vorschläge übernehmen'));
+    const [{ headers, body }] = anfragen;
+    gleich('App: An Claude Code gehen nur Kategorien und gewählte Namen',
+      [Object.keys(headers), Object.keys(JSON.parse(body)), JSON.parse(body).haendler],
+      [['content-type'], ['kategorien', 'haendler'], ['Zirkel Quax', 'Blorbo', 'Wumpel']]);
+    const mitVorschlag = await bestand();
+    gleich('App: Die Vorschläge sind verschlüsselt gespeichert, zugeordnet ist noch nichts',
+      [mitVorschlag.vorschlaege.map((v) => v.kategorie), mitVorschlag.buchungen.every((b) => b.kategorie === 'Sonstiges')],
+      [['Lebensmittel', 'Shopping'], true]);
+
+    // Das andere Gerät kennt die Buchungen, aber noch keine Vorschläge.
+    const anderes = fuehreZusammen(structuredClone(daten), mitVorschlag).daten;
+    gleich('Abgleich: Das andere Gerät bekommt die Vorschläge',
+      nichtZugeordnete(anderes, '2027-06').vorschlaege.map((h) => [h.name, h.vorschlag.kategorie]),
+      [['Zirkel Quax', 'Lebensmittel'], ['Blorbo', 'Shopping']]);
+    uebernehmeVorschlaege(anderes, nichtZugeordnete(anderes, '2027-06').vorschlaege, { ...werk, zeit: '2099-01-01T00:00:00.000Z' });
+    const zurueck = fuehreZusammen(mitVorschlag, anderes, daten);
+    gleich('Abgleich: Dort bestätigt, ist es auch hier zugeordnet und kein Vorschlag mehr offen',
+      [pruefeDaten(zurueck.daten).buchungen.filter((b) => b.kategorie !== 'Sonstiges').length,
+        aktive(zurueck.daten.vorschlaege).length, zurueck.konflikte], [2, 0, []]);
+
+    const alt = structuredClone(mitVorschlag);
+    delete alt.vorschlaege;
+    gleich('Bestand der Fassung 9 ohne Vorschläge bleibt lesbar', pruefeDaten(alt).vorschlaege, []);
+    await abgelehnt('Vorschlag ohne gültige Kategorie', () => (
+      pruefeDaten({ ...structuredClone(mitVorschlag), vorschlaege: [{ ...mitVorschlag.vorschlaege[0], kategorie: 'x' }] })), EingabeFehler);
   });
 }
 
@@ -3153,7 +3215,7 @@ async function pruefeAlles() {
     pruefeAssistentVergleich, pruefeAssistentRegelmaessig, pruefeAssistentZuordnen,
     pruefeEinmalZuordnen, pruefeEinmalZuordnenRand, pruefeVersionDrei, pruefeBestaetigen, pruefeVieleRegeln,
     pruefeAppMitAssistent, pruefeAppMitHaken, pruefeAppMitVielenUndOhneBuchungen,
-    pruefeQrRechnung, pruefeErinnern, pruefeAppMitRechnungen, pruefeKi, pruefeAppMitKi, pruefeAppMitKiZuordnung,
+    pruefeQrRechnung, pruefeErinnern, pruefeAppMitRechnungen, pruefeKi, pruefeAppMitKi, pruefeAppMitKiZuordnung, pruefeAppMitAbo,
     pruefeGmail, pruefeAppMitGmail, pruefeStatistik, pruefeAppMitStatistik,
   ]) {
     try {

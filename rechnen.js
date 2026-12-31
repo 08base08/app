@@ -1,4 +1,4 @@
-// Zahlzeit-Fassung 9
+// Zahlzeit-Fassung 10
 // Rechenregeln von Zahlzeit.
 // Greift nicht auf die Seite oder die Uhr zu: «heute», Zeitpunkt und neue IDs werden übergeben.
 // Beträge sind ganze Rappen, Kalenderdaten Texte wie 2027-01-31, Monate Texte wie 2027-01.
@@ -13,10 +13,11 @@ export const ANFANG = '1970-01-01T00:00:00.000Z';
 // «auszuege» die eingelesenen Kontoauszüge. «kategorien» enthält nur eigene, umbenannte und
 // gelöschte Kategorien, «bestaetigungen» die Antworten zu Wiederkehrendem und Rechnungsreihen.
 // «vorgaben» sind Einstellungen, die auf allen Geräten gelten, zurzeit nur die Vorlaufzeit.
+// «vorschlaege» sind noch nicht bestätigte Kategorien der KI, die Kennung ist jene der Regel.
 // «mails» merkt sich zu Mails aus Gmail nur eine unlesbare Kennung und den Zustand.
 export const LISTEN = [
   'rechnungen', 'buchungen', 'budgets', 'zuordnungen', 'auszuege', 'kategorien', 'bestaetigungen',
-  'vorgaben', 'mails',
+  'vorgaben', 'mails', 'vorschlaege',
 ];
 const MAILZUSTAENDE = ['uebernommen', 'ausgeblendet'];
 const VORLAUF = 'vorlauf';
@@ -181,6 +182,7 @@ export function leereDaten(zeit) {
     bestaetigungen: [],
     vorgaben: [],
     mails: [],
+    vorschlaege: [],
   };
 }
 
@@ -257,13 +259,17 @@ function hebeAufZwei(daten) {
 // Rechnet ältere Bestände schrittweise um. Version 2 kannte noch keinen Kontoauszug, Version 3
 // weder eigene Kategorien noch Bestätigungen, Version 4 weder Vorlaufzeit noch IBAN und Referenz.
 // «mails» kam zur Version 5 dazu, bevor sie in Betrieb ging, und darf darum fehlen.
+// «vorschlaege» darf auch fehlen: Eine ältere Fassung verliert höchstens unbestätigte Vorschläge.
 // Buchungen, Rechnungen und ihre Zeitpunkte bleiben, wie sie sind.
 export function hebeAn(daten) {
   if (daten?.version === 1) hebeAufZwei(daten);
   if (daten?.version === 2) Object.assign(daten, { version: 3, zuordnungen: [], auszuege: [] });
   if (daten?.version === 3) Object.assign(daten, { version: 4, kategorien: [], bestaetigungen: [] });
   if (daten?.version === 4) Object.assign(daten, { version: 5, vorgaben: [] });
-  if (daten?.version === 5) daten.mails ??= [];
+  if (daten?.version === 5) {
+    daten.mails ??= [];
+    daten.vorschlaege ??= [];
+  }
   return daten;
 }
 
@@ -333,6 +339,7 @@ export function pruefeDaten(daten) {
     )))
     && liste(daten.vorgaben, (v) => v.id === VORLAUF && istVorlaufzeit(v.tage))
     && liste(daten.mails, (m) => /^[0-9a-f]{64}$/.test(m.id) && MAILZUSTAENDE.includes(m.zustand))
+    && liste(daten.vorschlaege, (v) => ausgabekategorie(v.kategorie))
     && liste(daten.auszuege, (a) => (
       datum(a.von) && datum(a.bis) && Number.isInteger(a.anzahl) && a.anzahl >= 0
       && [a.rechnungen, a.wieder].every((ids) => Array.isArray(ids) && ids.every(text))
