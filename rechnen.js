@@ -1,4 +1,4 @@
-// Zahlzeit-Fassung 10
+// Zahlzeit-Fassung 11
 // Rechenregeln von Zahlzeit.
 // Greift nicht auf die Seite oder die Uhr zu: «heute», Zeitpunkt und neue IDs werden übergeben.
 // Beträge sind ganze Rappen, Kalenderdaten Texte wie 2027-01-31, Monate Texte wie 2027-01.
@@ -15,12 +15,16 @@ export const ANFANG = '1970-01-01T00:00:00.000Z';
 // «vorgaben» sind Einstellungen, die auf allen Geräten gelten, zurzeit nur die Vorlaufzeit.
 // «vorschlaege» sind noch nicht bestätigte Kategorien der KI, die Kennung ist jene der Regel.
 // «mails» merkt sich zu Mails aus Gmail nur eine unlesbare Kennung und den Zustand.
+// «merker» sind das Sparziel und das Datum der letzten Sicherung, gleich auf allen Geräten.
 export const LISTEN = [
   'rechnungen', 'buchungen', 'budgets', 'zuordnungen', 'auszuege', 'kategorien', 'bestaetigungen',
-  'vorgaben', 'mails', 'vorschlaege',
+  'vorgaben', 'mails', 'vorschlaege', 'merker',
 ];
 const MAILZUSTAENDE = ['uebernommen', 'ausgeblendet'];
 const VORLAUF = 'vorlauf';
+const SPARZIEL = 'sparziel';
+const SICHERUNG = 'sicherung';
+const SICHERUNG_GILT_TAGE = 30;
 const VORLAUF_ZU_BEGINN = 3;
 export const VORLAUF_HOECHSTENS = 14;
 // So beginnt die Kennung einer Buchung aus dem Kontoauszug, danach folgt die ZKB-Referenz.
@@ -183,6 +187,7 @@ export function leereDaten(zeit) {
     vorgaben: [],
     mails: [],
     vorschlaege: [],
+    merker: [],
   };
 }
 
@@ -260,6 +265,7 @@ function hebeAufZwei(daten) {
 // weder eigene Kategorien noch Bestätigungen, Version 4 weder Vorlaufzeit noch IBAN und Referenz.
 // «mails» kam zur Version 5 dazu, bevor sie in Betrieb ging, und darf darum fehlen.
 // «vorschlaege» darf auch fehlen: Eine ältere Fassung verliert höchstens unbestätigte Vorschläge.
+// Dasselbe gilt für «merker».
 // Buchungen, Rechnungen und ihre Zeitpunkte bleiben, wie sie sind.
 export function hebeAn(daten) {
   if (daten?.version === 1) hebeAufZwei(daten);
@@ -269,6 +275,7 @@ export function hebeAn(daten) {
   if (daten?.version === 5) {
     daten.mails ??= [];
     daten.vorschlaege ??= [];
+    daten.merker ??= [];
   }
   return daten;
 }
@@ -340,6 +347,9 @@ export function pruefeDaten(daten) {
     && liste(daten.vorgaben, (v) => v.id === VORLAUF && istVorlaufzeit(v.tage))
     && liste(daten.mails, (m) => /^[0-9a-f]{64}$/.test(m.id) && MAILZUSTAENDE.includes(m.zustand))
     && liste(daten.vorschlaege, (v) => ausgabekategorie(v.kategorie))
+    && liste(daten.merker, (m) => (
+      (m.id === SPARZIEL && zahlung(m.betrag)) || (m.id === SICHERUNG && datum(m.datum))
+    ))
     && liste(daten.auszuege, (a) => (
       datum(a.von) && datum(a.bis) && Number.isInteger(a.anzahl) && a.anzahl >= 0
       && [a.rechnungen, a.wieder].every((ids) => Array.isArray(ids) && ids.every(text))
@@ -714,6 +724,34 @@ export function setzeVorlaufzeit(daten, tage, werk) {
   hinzufuegen(daten.vorgaben, { tage }, werk, VORLAUF);
 }
 
+const merker = (daten, id) => aktive(daten.merker).find((m) => m.id === id);
+
+// So viel soll am Monatsende übrig bleiben, null ohne Ziel.
+export const sparziel = (daten) => merker(daten, SPARZIEL)?.betrag ?? null;
+
+// Ein leeres Feld entfernt das Ziel.
+export function setzeSparziel(daten, text, werk) {
+  if (text.trim() === '') entfernen(daten.merker, SPARZIEL, werk);
+  else hinzufuegen(daten.merker, { betrag: leseBetrag(text) }, werk, SPARZIEL);
+}
+
+export function merkeSicherung(daten, datum, werk) {
+  Object.assign(daten.einstellungen, { letzteSicherung: datum, geaendert: werk.zeit });
+  hinzufuegen(daten.merker, { datum }, werk, SICHERUNG);
+}
+
+// Auch eine Sicherung vom anderen Gerät zählt. Ergibt null, wenn es noch keine gibt.
+export function letzteSicherung(daten) {
+  const tage = [daten.einstellungen.letzteSicherung, merker(daten, SICHERUNG)?.datum].filter(Boolean);
+  return tage.sort().at(-1) ?? null;
+}
+
+export function istSicherungFaellig(daten, heute) {
+  if (!aktive(daten.buchungen).length && !aktive(daten.rechnungen).length) return false;
+  const letzte = letzteSicherung(daten);
+  return !letzte || plusTage(letzte, SICHERUNG_GILT_TAGE) < heute;
+}
+
 // «kennung» ist die Prüfsumme der Mail-Kennung, nie Absender oder Betreff.
 export function merkeMail(daten, kennung, zustand, werk) {
   hinzufuegen(daten.mails, { zustand }, werk, kennung);
@@ -902,6 +940,26 @@ export function uebernehmeVormonat(daten, monat, werk) {
     hinzufuegen(daten.budgets, { monat, kategorie: z.kategorie, betrag: z.grenze }, werk);
   }
   return neue.length;
+}
+
+// ---------- Tabelle ----------
+
+export function jahreMitBuchungen(daten) {
+  return [...new Set(aktive(daten.buchungen).map((b) => b.datum.slice(0, 4)))].sort().reverse();
+}
+
+// Ein Text, der wie eine Formel beginnt, bekommt ein Hochkomma, damit Excel nichts ausrechnet.
+const zelle = (text) => `"${text.replace(/^(?=\s*[=+\-@])/, "'").replace(/"/g, '""')}"`;
+
+// Buchungen als CSV für Excel, die älteste zuoberst. Ohne «jahr» sind es alle.
+export function buchungenAlsTabelle(daten, jahr = '') {
+  const { name } = kategorienVon(daten);
+  const zeilen = aktive(daten.buchungen).filter((b) => b.datum.startsWith(jahr)).sort(neusteZuerst).reverse()
+    .map((b) => [
+      formatDatum(b.datum), zelle(b.haendler), zelle(name(b.kategorie)),
+      ...['einnahme', 'ausgabe'].map((art) => (b.art === art ? betragFuerEingabe(b.betrag) : '')), zelle(b.notiz),
+    ].join(';'));
+  return `\ufeff${['Datum;Händler;Kategorie;Einnahme;Ausgabe;Notiz', ...zeilen].join('\r\n')}\r\n`;
 }
 
 // ---------- Übersicht ----------

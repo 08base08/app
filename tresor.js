@@ -1,4 +1,4 @@
-// Zahlzeit-Fassung 10
+// Zahlzeit-Fassung 11
 // Verschlüsselung und Sicherungsformat. Nur Web Crypto des Browsers:
 // PBKDF2 mit SHA-256, danach AES-GCM mit 256 Bit und neuem IV bei jedem Verschlüsseln.
 //

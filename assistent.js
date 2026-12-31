@@ -1,4 +1,4 @@
-// Zahlzeit-Fassung 10
+// Zahlzeit-Fassung 11
 // Rechnet für den Assistenten: Was fällt auf, was kommt immer wieder, was ist nicht zugeordnet?
 // Reine Funktionen wie in «rechnen.js»: Daten, Monat, «heute» und Zeitpunkt werden übergeben.
 // Das Ergebnis wird immer neu gerechnet und nie gespeichert. Daten ändern nur «ordneZu» und

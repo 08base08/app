@@ -1,4 +1,4 @@
-/* Zahlzeit-Fassung 10 */
+/* Zahlzeit-Fassung 11 */
 /* Gestaltung von Zahlzeit: zuerst für 375 Pixel Breite, ab 800 Pixel mehrspaltig. */
 
 :root {
@@ -154,6 +154,7 @@ input[type="checkbox"] { width: 24px; min-height: 24px; accent-color: var(--grue
 button.buchung { display: block; width: 100%; padding: 0.7rem 0.25rem; border: 0; border-bottom: 1px solid var(--linie); border-radius: 0; text-align: left; }
 li:last-child > button.buchung { border-bottom: 0; }
 
+.zuordnen { scroll-margin-top: 5rem; }
 .balken { height: 10px; margin: 0.5rem 0; border-radius: 5px; background: var(--gruen-zart); overflow: hidden; }
 .balken > div { height: 100%; background: var(--gruen); }
 .balken.zuviel { background: var(--warnung-zart); }

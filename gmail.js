@@ -1,4 +1,4 @@
-// Zahlzeit-Fassung 10
+// Zahlzeit-Fassung 11
 // Sucht in Gmail nach Mails mit PDF im Anhang. Nur lesend, Mailtexte werden nicht angefordert.
 // Der Netzzugriff «netz» wird übergeben, die Prüfseite stellt Google damit nach.
 // Fehlermeldungen enthalten nie den Zugang oder den Text eines fremden Fehlers.

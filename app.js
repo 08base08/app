@@ -1,4 +1,4 @@
-// Zahlzeit-Fassung 10
+// Zahlzeit-Fassung 11
 // Anzeige, Eingaben und Sperren von Zahlzeit.
 // Eingaben des Benutzers gelangen nur als Text auf die Seite, siehe «el».
 
@@ -10,7 +10,8 @@ import {
   istUeberfaellig, leereDaten, loescheBuchung, loescheBudget, loescheRechnung, monatVon,
   merkeMail, monatsStand, nimmZahlungZurueck,plusMonate, pruefeDaten, speichereBuchung, speichereBudget,
   speichereRechnung, sucheBuchungen, uebernehmeVormonat, ueberfaellige, verpflichtungen,
-  zeitNach,
+  buchungenAlsTabelle, istSicherungFaellig, jahreMitBuchungen, letzteSicherung, merkeSicherung, setzeSparziel,
+  sparziel, zeitNach,
 } from './rechnen.js';
 import {
   PASSWORT_MINDESTLAENGE, TresorFehler, entschluessle, leseSicherung, neuerTresor, oeffne,
@@ -1600,6 +1601,56 @@ function zeichneUebersicht() {
   ];
 }
 
+function zeichneZuErledigen(tag) {
+  const anzahl = nichtZugeordnete(zustand.daten, zustand.monat).vorschlaege.length;
+  const sicherung = istSicherungFaellig(zustand.daten, tag);
+  if (!anzahl && !sicherung) return null;
+  const letzte = letzteSicherung(zustand.daten);
+  return el('section', { klasse: 'karte stapel' },
+    el('h2', {}, 'Zu erledigen'),
+    ...(anzahl ? [
+      el('p', {}, `${anzahlText(anzahl, 'Vorschlag wartet', 'Vorschläge warten')} auf deine Bestätigung.`),
+      el('div', { klasse: 'knoepfe' }, knopf('Vorschläge prüfen', () => {
+        geheZu({ bereich: 'buchungen', ansicht: 'assistent' });
+        document.querySelector('.zuordnen')?.scrollIntoView();
+      }, 'haupt'))] : []),
+    ...(sicherung ? [
+      el('p', {}, letzte ? `Die letzte Sicherung ist vom ${formatDatum(letzte)}.` : 'Es gibt noch keine Sicherung.'),
+      el('div', { klasse: 'knoepfe' }, knopf('Jetzt sichern', () => versuche(ladeSicherungHerunter)))] : []));
+}
+
+function bearbeiteSparziel() {
+  const betrag = betragEingabe(sparziel(zustand.daten) ?? undefined);
+  zeigeDialog({
+    titel: 'Sparziel pro Monat',
+    inhalt: [beschriftet('Betrag in CHF', betrag,
+      'So viel soll am Monatsende übrig bleiben. Leer lassen, um das Ziel zu entfernen.')],
+    beiOk: async () => {
+      await aendere((daten, werk) => setzeSparziel(daten, betrag.value, werk));
+      melde(sparziel(zustand.daten) ? 'Sparziel gespeichert.' : 'Kein Sparziel gesetzt.');
+    },
+  });
+}
+
+// «uebrig» ist der Überschuss des Monats nach offenen Rechnungen und erwarteten Zahlungen.
+function zeichneSparziel(uebrig, tag) {
+  const ziel = sparziel(zustand.daten);
+  const lage = zustand.monat.localeCompare(monatVon(tag));
+  const fehlt = ziel - uebrig;
+  const stand = lage < 0 ? `Übrig geblieben: ${formatBetrag(uebrig)}` : `Voraussichtlich übrig: ${formatBetrag(uebrig)}`;
+  const urteil = lage < 0 ? ['Ziel erreicht.', `Ziel nicht erreicht, es fehlten ${formatBetrag(fehlt)}.`]
+    : ['Du bist auf Kurs.', `Bis zum Ziel fehlen ${formatBetrag(fehlt)}. Einnahmen zählen erst, wenn sie verbucht sind.`];
+  return el('section', { klasse: 'karte stapel sparziel' },
+    el('div', { klasse: 'zeile' }, el('h2', {}, 'Sparziel'),
+      ziel ? el('span', { klasse: 'betrag' }, formatBetrag(ziel)) : null),
+    ...(ziel && lage <= 0 ? [
+      balken(Math.max(uebrig, 0), ziel),
+      el('p', {}, stand),
+      el('p', { klasse: fehlt > 0 ? 'warnung' : '' }, urteil[fehlt > 0 ? 1 : 0])] : []),
+    ziel ? null : leer('Lege fest, wie viel am Monatsende übrig bleiben soll.'),
+    el('div', { klasse: 'knoepfe' }, knopf(ziel ? 'Sparziel ändern' : 'Sparziel setzen', bearbeiteSparziel)));
+}
+
 function zeichneMonatsUebersicht() {
   const { daten, monat } = zustand;
   const tag = heute();
@@ -1621,6 +1672,7 @@ function zeichneMonatsUebersicht() {
   }
   return [
     ...(dringende.length ? [zeichneDringende(dringende, tag)] : []),
+    zeichneZuErledigen(tag),
     el('div', { klasse: 'kacheln' },
       ueberschuss,
       kachel('Einnahmen', formatBetrag(stand.einnahmen)),
@@ -1630,6 +1682,7 @@ function zeichneMonatsUebersicht() {
       kachel('Verbleibendes Budget',
         budget.zeilen.length ? formatBetrag(budget.verbleibend) : '–',
         budget.zeilen.length ? '' : 'Noch kein Budget gesetzt')),
+    zeichneSparziel(stand.ueberschuss - erwartete.summe, tag),
     ...(hinweise.length ? [el('section', { klasse: 'karte stapel' },
       el('h2', {}, 'Das fällt auf'),
       ...hinweise.map(({ text }) => el('p', { klasse: 'notiz' }, text)),
@@ -2882,7 +2935,8 @@ function zeichneVorlaufzeit() {
 }
 
 function zeichneMehr() {
-  const { farbe, letzteSicherung } = zustand.daten.einstellungen;
+  const { farbe } = zustand.daten.einstellungen;
+  const letzte = letzteSicherung(zustand.daten);
   const ohneAbgleich = 'Ohne Abgleich werden Änderungen nur in diesem Browser gespeichert. Werden die '
     + `Browserdaten gelöscht, hilft dafür nur eine Sicherung. ${zustand.basis
       ? 'Der verschlüsselte Stand vom letzten Abgleich bleibt bei GitHub, bis du ihn dort löschst. ' : ''}`;
@@ -2892,14 +2946,18 @@ function zeichneMehr() {
       zeichneKategorien(),
       el('section', { klasse: 'karte stapel' },
         el('h2', {}, 'Sicherung'),
-        el('p', { klasse: letzteSicherung ? '' : 'warnung' }, letzteSicherung
-          ? `Letzte Sicherung heruntergeladen am ${formatDatum(letzteSicherung)}.`
+        el('p', { klasse: letzte ? '' : 'warnung' }, letzte
+          ? `Letzte Sicherung heruntergeladen am ${formatDatum(letzte)}.`
           : 'Noch keine Sicherung heruntergeladen.'),
         leer(`${zustand.zugang ? '' : ohneAbgleich}Eine neue Sicherung wird mit deinem jetzigen `
           + 'Passwort verschlüsselt. Ältere öffnen sich mit dem Passwort, das beim Herunterladen galt.'),
         el('div', { klasse: 'knoepfe' },
           knopf('Sicherung herunterladen', () => versuche(ladeSicherungHerunter), 'haupt'),
           knopf('Sicherung einlesen', zeigeEinlesen))),
+      el('section', { klasse: 'karte stapel' },
+        el('h2', {}, 'Buchungen als Tabelle'),
+        leer('Für Excel oder Numbers, zum Beispiel für die Steuern. Als Sicherung taugt die Tabelle nicht.'),
+        el('div', { klasse: 'knoepfe' }, knopf('Tabelle herunterladen', frageTabelle))),
       el('section', { klasse: 'karte stapel' }, ...zeichneAbgleich()),
       el('section', { klasse: 'karte stapel' }, ...zeichneAuszugVerwaltung()),
       zeichneVorlaufzeit(),
@@ -2990,9 +3048,7 @@ async function gibWeiter(datei) {
 async function ladeSicherungHerunter() {
   const { tresor } = zustand;
   const tag = heute();
-  const setzeDatum = (daten, werk) => {
-    Object.assign(daten.einstellungen, { letzteSicherung: tag, geaendert: werk.zeit });
-  };
+  const setzeDatum = (daten, werk) => merkeSicherung(daten, tag, werk);
   const { geladen, problem } = await sichere({
     // In der Warteschlange, damit eigene Änderungen vorher fertig gespeichert sind.
     pruefeStand: () => warteschlange.reihe(pruefeGespeichertenStand),
@@ -3009,6 +3065,28 @@ async function ladeSicherungHerunter() {
     merkeDatum: () => aendere(setzeDatum),
   });
   if (geladen) melde(sicherungsMeldung(problem));
+}
+
+function frageTabelle() {
+  const jahre = jahreMitBuchungen(zustand.daten);
+  if (!jahre.length) {
+    melde('Es gibt noch keine Buchungen.');
+    return;
+  }
+  const jahr = auswahl([...jahre.map((j) => [j, j]), ['', 'Alle Jahre']], jahre[0]);
+  zeigeDialog({
+    titel: 'Buchungen als Tabelle',
+    ok: 'Herunterladen',
+    inhalt: [
+      beschriftet('Jahr', jahr),
+      el('p', { klasse: 'warnung' }, 'Diese Datei ist nicht verschlüsselt. Wer sie öffnet, sieht alle Buchungen darin.'),
+    ],
+    beiOk: async () => {
+      const name = `Zahlzeit-Buchungen-${jahr.value || 'alle'}.csv`;
+      const text = buchungenAlsTabelle(zustand.daten, jahr.value);
+      if (await gibWeiter(new File([text], name, { type: 'text/csv' }))) melde('Die Tabelle wird heruntergeladen.');
+    },
+  });
 }
 
 function zeigeEinlesen() {

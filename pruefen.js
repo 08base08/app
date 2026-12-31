@@ -1,4 +1,4 @@
-// Zahlzeit-Fassung 10
+// Zahlzeit-Fassung 11
 // Rechnet die Punkte unter «Fertig, wenn» im Browser nach, mit erfundenen Daten.
 // Gespeichert wird nur in einer eigenen Testdatenbank, die danach gelöscht wird.
 
@@ -7,7 +7,7 @@ import {
   formatBetrag, formatMonat, hinzufuegen, leereDaten, leseBetrag, loescheBuchung, loescheKategorie, loescheRechnung,
   merkeMail, monatVon, monatsStand, nimmZahlungZurueck, plusMonate, plusTage, pruefeDaten, speichereBuchung,
   speichereBudget, speichereKategorie, speichereRechnung, setzeVorlaufzeit, uebernehmeVormonat, vorlaufzeit,
-  vorschau,
+  buchungenAlsTabelle, istSicherungFaellig, letzteSicherung, merkeSicherung, setzeSparziel, sparziel, vorschau,
 } from './rechnen.js';
 import { deuteFund, leseQrText, terminTag, warnungenZu } from './qrrechnung.js';
 import {
@@ -2779,6 +2779,90 @@ async function pruefeAppMitAbo() {
   });
 }
 
+// ---------- Sparziel, Erinnerung an die Sicherung und Tabelle ----------
+
+async function pruefeMerker() {
+  const daten = leereDaten(ZEIT);
+  gleich('Sicherung: Ohne Einträge keine Erinnerung', istSicherungFaellig(daten, HEUTE), false);
+  const buche = (art, haendler, betrag, datum, notiz = '') => speichereBuchung(daten, {
+    art, haendler, betrag, datum, notiz, kategorie: art === 'ausgabe' ? 'Lebensmittel' : 'Einkommen',
+  }, null, werk);
+  buche('ausgabe', '=1+1; "Test"', '1234.50', '2026-12-05', 'zwei\nZeilen');
+  buche('einnahme', 'Muster AG', '5000', '2026-11-25');
+  buche('ausgabe', 'Laden', '7', '2025-01-02');
+  gleich('Sicherung: Mit Einträgen, aber ohne Sicherung wird erinnert', istSicherungFaellig(daten, HEUTE), true);
+  merkeSicherung(daten, '2026-11-30', werk);
+  gleich('Sicherung: Nach 30 Tagen noch nicht, nach 31 schon',
+    ['2026-12-30', '2026-12-31'].map((tag) => istSicherungFaellig(daten, tag)), [false, true]);
+
+  const kopf = '\ufeffDatum;Händler;Kategorie;Einnahme;Ausgabe;Notiz\r\n';
+  const von2026 = '25.11.2026;"Muster AG";"Einkommen";5000.00;;""\r\n'
+    + '05.12.2026;"\'=1+1; ""Test""";"Lebensmittel";;1234.50;"zwei\nZeilen"\r\n';
+  gleich('Tabelle: Jahr 2026, Formeln entschärft', buchungenAlsTabelle(daten, '2026'), kopf + von2026);
+  gleich('Tabelle: Alle Jahre, die älteste Buchung zuoberst', buchungenAlsTabelle(daten),
+    `${kopf}02.01.2025;"Laden";"Lebensmittel";;7.00;""\r\n${von2026}`);
+
+  const anderes = structuredClone(daten);
+  anderes.einstellungen.letzteSicherung = null;
+  const spaeter = { ...werk, zeit: '2099-01-01T00:00:00.000Z' };
+  setzeSparziel(daten, '500', werk);
+  setzeSparziel(anderes, '1’000.50', spaeter);
+  merkeSicherung(anderes, '2026-12-20', spaeter);
+  const verbunden = fuehreZusammen(daten, anderes);
+  gleich('Abgleich: Das neuere Sparziel und die neuere Sicherung gelten, ohne Hinweis',
+    [sparziel(verbunden.daten), letzteSicherung({ ...verbunden.daten, einstellungen: daten.einstellungen }),
+      verbunden.konflikte], [100050, '2026-12-20', []]);
+  setzeSparziel(verbunden.daten, ' ', spaeter);
+  gleich('Sparziel: Leer entfernt es, auch beim Abgleich mit dem alten Stand',
+    sparziel(fuehreZusammen(pruefeDaten(verbunden.daten), anderes).daten), null);
+  await abgelehnt('Sparziel null', () => setzeSparziel(daten, '0', werk), EingabeFehler);
+  const alt = structuredClone(daten);
+  delete alt.merker;
+  gleich('Bestand der Fassung 10 ohne Merker bleibt lesbar', pruefeDaten(alt).merker, []);
+  await abgelehnt('Unbekannter Merker', () => (
+    pruefeDaten({ ...structuredClone(daten), merker: [{ ...daten.merker[0], id: 'x' }] })), EingabeFehler);
+}
+
+async function pruefeAppMitMerkern() {
+  const daten = zuordnungsDaten();
+  hinzufuegen(daten.vorschlaege, { kategorie: 'Shopping' }, werk, nichtZugeordnete(daten, '2027-06').ohneVorschlag[0].schluessel);
+  const einnahme = (datum, betrag) => speichereBuchung(daten, {
+    art: 'einnahme', haendler: 'Muster AG', betrag, datum, kategorie: 'Einkommen', notiz: '',
+  }, null, werk);
+  einnahme('2027-06-01', '9000');
+  einnahme('2027-05-01', '100');
+  const uhr = () => new Date(2027, 5, 10, 10, 0);
+  await mitApp(neuesTestGithub(), { daten, zugang: testZugang(true), basis: daten, uhr }, async (app) => {
+    const karte = () => app.inhalt.querySelector('.sparziel').textContent;
+    app.klicke('Übersicht');
+    gleich('App: Die Übersicht nennt den wartenden Vorschlag und die fehlende Sicherung',
+      ['1 Vorschlag wartet auf deine Bestätigung.', 'Es gibt noch keine Sicherung.'].map((t) => app.text().includes(t)), [true, true]);
+    app.klicke('Sparziel setzen');
+    app.bestaetige('500');
+    await app.dialogZu();
+    gleich('App: Mit dem Lohn auf Kurs', [karte().includes('CHF 500.00'), karte().includes('Du bist auf Kurs.')], [true, true]);
+    app.klicke('Sparziel ändern');
+    app.bestaetige('20000');
+    await app.dialogZu();
+    const { ueberschuss } = monatsStand(daten, '2027-06', '2027-06-10');
+    gleich('App: Sonst steht da, wie viel fehlt',
+      karte().includes(`Bis zum Ziel fehlen ${formatBetrag(2000000 - ueberschuss)}.`), true);
+    const sicherung = await fangeDownload(() => app.klicke('Jetzt sichern'));
+    await warteBis('Datum gemerkt', () => !app.finde('Jetzt sichern'));
+    gleich('App: Nach dem Sichern ist die Erinnerung weg, das Datum steht in der Datei',
+      letzteSicherung(await leseSicherung(sicherung, PASSWORT)), '2027-06-10');
+    app.klicke('Vorschläge prüfen');
+    gleich('App: Der Hinweis führt zum Zuordnen', Boolean(app.finde('Alle Vorschläge übernehmen')), true);
+    app.klicke('Mehr');
+    app.klicke('Tabelle herunterladen');
+    gleich('App: Die Tabelle warnt, dass sie nicht verschlüsselt ist', app.dialog.textContent.includes('nicht verschlüsselt'), true);
+    const tabelle = await fangeDownload(() => app.bestaetige());
+    await app.dialogZu();
+    gleich('App: Die Tabelle enthält alle Buchungen des Jahres', tabelle.trimEnd().split('\r\n').length,
+      1 + aktive(daten.buchungen).filter((b) => b.datum.startsWith('2027')).length);
+  });
+}
+
 // ---------- Rechnungen aus Gmail ----------
 
 const GMAIL_ID = '000000000000-erfunden.apps.googleusercontent.com';
@@ -3215,7 +3299,7 @@ async function pruefeAlles() {
     pruefeAssistentVergleich, pruefeAssistentRegelmaessig, pruefeAssistentZuordnen,
     pruefeEinmalZuordnen, pruefeEinmalZuordnenRand, pruefeVersionDrei, pruefeBestaetigen, pruefeVieleRegeln,
     pruefeAppMitAssistent, pruefeAppMitHaken, pruefeAppMitVielenUndOhneBuchungen,
-    pruefeQrRechnung, pruefeErinnern, pruefeAppMitRechnungen, pruefeKi, pruefeAppMitKi, pruefeAppMitKiZuordnung, pruefeAppMitAbo,
+    pruefeQrRechnung, pruefeErinnern, pruefeAppMitRechnungen, pruefeKi, pruefeAppMitKi, pruefeAppMitKiZuordnung, pruefeAppMitAbo, pruefeMerker, pruefeAppMitMerkern,
     pruefeGmail, pruefeAppMitGmail, pruefeStatistik, pruefeAppMitStatistik,
   ]) {
     try {

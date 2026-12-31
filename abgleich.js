@@ -1,4 +1,4 @@
-// Zahlzeit-Fassung 10
+// Zahlzeit-Fassung 11
 // Abgleich mit einer verschlüsselten Datei in einem privaten Bereich bei GitHub.
 // Der Netzzugriff «netz» wird übergeben, die Prüfseite stellt GitHub damit nach.
 // Fehlermeldungen enthalten nie den Zugangsschlüssel oder den Text eines fremden Fehlers.
