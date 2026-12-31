@@ -1,4 +1,4 @@
-// Zahlzeit-Fassung 8
+// Zahlzeit-Fassung 9
 // Rechnet die Punkte unter «Fertig, wenn» im Browser nach, mit erfundenen Daten.
 // Gespeichert wird nur in einer eigenen Testdatenbank, die danach gelöscht wird.
 
@@ -31,7 +31,9 @@ import {
 import {
   gitSha,gleicheAb, leseZugang, neuesGithub, oeffneOnline, waehleStand,
 } from './abgleich.js';
-import { KiFehler, ZU_LANGE, frageKi, stelleFrageZusammen, ungefaehreKosten } from './ki.js';
+import {
+  KiFehler, ZU_LANGE, frageKi, leseZuordnung, stelleFrageZusammen, stelleZuordnungZusammen, ungefaehreKosten,
+} from './ki.js';
 import {
   ANMELDEFRIST_MS, KANAL, anmeldeAdresse, ladeAnhang, leseClientId, leseRueckkehr, mailKennung, neuerState,
   sucheMails,
@@ -2611,6 +2613,110 @@ async function pruefeAppMitKi() {
   });
 }
 
+// ---------- Vorschläge der KI für «Sonstiges» ----------
+
+function zuordnungsDaten() {
+  const daten = leereDaten(ZEIT);
+  for (const [haendler, betrag] of [['Zirkel Quax', '77.35'], ['Blorbo', '50'], ['Wumpel', '30'], ['Muster, Anna', '20']]) {
+    speichereBuchung(daten, {
+      art: 'ausgabe', haendler, betrag, datum: '2027-06-05', kategorie: 'Sonstiges', notiz: 'Privatnotiz',
+    }, null, werk);
+  }
+  return daten;
+}
+
+const kiZuordnung = (...paare) => kiText(JSON.stringify({
+  zuordnungen: paare.map(([nummer, kategorie]) => ({ nummer, kategorie })),
+}));
+
+async function pruefeAppMitKiZuordnung() {
+  const daten = zuordnungsDaten();
+  const haendler = [{ schluessel: 'a', name: 'Zirkel Quax' }, { schluessel: 'b', name: 'Blorbo' }];
+  const lese = (text, abgeschnitten = false) => (
+    [...leseZuordnung(daten, haendler, { letzterText: JSON.stringify(text), abgeschnitten })]);
+  gleich('KI-Zuordnung: Nur bekannte Nummern und Kategorien zählen, nie Sonstiges oder Umbuchungen',
+    lese({ zuordnungen: [[1, 'Lebensmittel'], [2, null], [3, 'Lebensmittel'], [0, 'Lebensmittel'], [2, 'Erfunden'],
+      [2, 'Sonstiges'], [2, 'Umbuchungen']].map(([nummer, kategorie]) => ({ nummer, kategorie })) }), [['a', 'Lebensmittel']]);
+  await abgelehnt('KI-Zuordnung: Falsche Form', () => lese({}), KiFehler);
+  await abgelehnt('KI-Zuordnung: Abgeschnittene Antwort', () => lese({ zuordnungen: [] }, true), KiFehler);
+  await abgelehnt('KI-Zuordnung: Ohne Händler', () => stelleZuordnungZusammen(daten, []), EingabeFehler);
+
+  const github = neuesTestGithub();
+  const anfragen = [];
+  let antworte = () => kiText('', 'schema_enforcement_failed');
+  const netzGithub = github.netz;
+  github.netz = async (adresse, optionen) => {
+    if (new URL(adresse).hostname !== 'api.anthropic.com') return netzGithub(adresse, optionen);
+    anfragen.push(optionen.body);
+    return antworte(optionen);
+  };
+  const uhr = () => new Date(2027, 5, 10, 10, 0);
+  await mitApp(github, { daten, zugang: testZugang(true), basis: daten, uhr }, async (app) => {
+    const { dialog, inhalt } = app;
+    const stand = async () => Object.fromEntries((await entschluessle(app.tresor, await app.speicher.lies()))
+      .buchungen.map((b) => [b.haendler, b.kategorie]));
+    app.klicke('Buchungen');
+    app.klicke('Assistent');
+    app.klicke('KI einrichten');
+    dialog.querySelector('input[type="checkbox"]').checked = true;
+    app.bestaetige('on', KI_SCHLUESSEL);
+    await app.dialogZu();
+    const hole = async () => {
+      app.klicke('KI-Vorschläge holen');
+      const haken = [...dialog.querySelectorAll('input[type="checkbox"]')].map((h) => [h.name, h.checked]);
+      app.bestaetige();
+      await app.dialogZu();
+      return haken;
+    };
+    const haken = await hole();
+    gleich('App: Alle Namen stehen zur Wahl, die Person ist abgewählt', haken.map(([, an]) => an), [true, true, true, false]);
+    await warteBis('Meldung', () => inhalt.querySelector('.zuordnen .fehler'));
+    gleich('App: Ohne brauchbare Antwort gibt es eine Meldung und keinen Vorschlag',
+      [inhalt.querySelector('.zuordnen .fehler').textContent.includes('nicht vollständig'),
+        Boolean(app.finde('Alle Vorschläge übernehmen')), anfragen.length], [true, false, 1]);
+
+    antworte = bisAbbruch;
+    await hole();
+    await warteBis('Anfrage unterwegs', () => anfragen.length === 2);
+    app.klicke('KI abbrechen');
+    await warteBis('Abbruch', () => inhalt.querySelector('.zuordnen .fehler')?.textContent.includes('Abgebrochen'));
+
+    antworte = () => kiZuordnung([1, 'Lebensmittel'], [2, 'Lebensmittel'], [3, null]);
+    await hole();
+    await warteBis('Vorschläge', () => app.finde('Alle Vorschläge übernehmen'));
+    gleich('App: An die KI gehen nur Namen, keine Beträge, Notizen, Daten oder Personen',
+      ['Zirkel Quax', 'Blorbo', 'Wumpel', 'Muster, Anna', '77.35', '7735', 'Privatnotiz', '2027', KI_SCHLUESSEL]
+        .map((teil) => anfragen[2].includes(teil)), [true, true, true, false, false, false, false, false, false]);
+    gleich('App: Vorschläge allein ändern nichts', Object.values(await stand()).every((k) => k === 'Sonstiges'), true);
+    const rahmen = inhalt.parentElement;
+    rahmen.hidden = false;
+    rahmen.style.width = '375px';
+    gleich('App: KI-Vorschläge bei 375 Pixeln, nichts läuft hinaus', inhalt.scrollWidth <= inhalt.clientWidth, true);
+    rahmen.hidden = true;
+
+    app.klicke('Alle Vorschläge übernehmen');
+    const felder = [...dialog.querySelectorAll('select')];
+    gleich('App: Je Vorschlag steht die Kategorie zum Ändern da', felder.map((f) => f.value), ['Lebensmittel', 'Lebensmittel']);
+    felder[1].value = 'Umbuchungen';
+    felder[1].dispatchEvent(new Event('change'));
+    app.bestaetige();
+    await app.dialogZu();
+    gleich('App: Bestätigtes und Korrigiertes ist gespeichert, der Rest bleibt', await stand(),
+      { 'Zirkel Quax': 'Lebensmittel', Blorbo: 'Umbuchungen', Wumpel: 'Sonstiges', 'Muster, Anna': 'Sonstiges' });
+    gleich('App: Danach ist kein Vorschlag mehr offen', Boolean(app.finde('Alle Vorschläge übernehmen')), false);
+
+    antworte = () => kiZuordnung([1, 'Lebensmittel']);
+    await hole();
+    await warteBis('Neuer Vorschlag', () => app.finde('Alle Vorschläge übernehmen'));
+    app.sperre();
+    await app.entsperre();
+    await warteBis('KI eingeschaltet', () => app.finde('Ausschalten'));
+    app.klicke('Buchungen');
+    app.klicke('Assistent');
+    gleich('App: Nach dem Sperren sind die Vorschläge weg', Boolean(app.finde('Alle Vorschläge übernehmen')), false);
+  });
+}
+
 // ---------- Rechnungen aus Gmail ----------
 
 const GMAIL_ID = '000000000000-erfunden.apps.googleusercontent.com';
@@ -3047,7 +3153,7 @@ async function pruefeAlles() {
     pruefeAssistentVergleich, pruefeAssistentRegelmaessig, pruefeAssistentZuordnen,
     pruefeEinmalZuordnen, pruefeEinmalZuordnenRand, pruefeVersionDrei, pruefeBestaetigen, pruefeVieleRegeln,
     pruefeAppMitAssistent, pruefeAppMitHaken, pruefeAppMitVielenUndOhneBuchungen,
-    pruefeQrRechnung, pruefeErinnern, pruefeAppMitRechnungen, pruefeKi, pruefeAppMitKi,
+    pruefeQrRechnung, pruefeErinnern, pruefeAppMitRechnungen, pruefeKi, pruefeAppMitKi, pruefeAppMitKiZuordnung,
     pruefeGmail, pruefeAppMitGmail, pruefeStatistik, pruefeAppMitStatistik,
   ]) {
     try {

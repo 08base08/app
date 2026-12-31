@@ -1,4 +1,4 @@
-// Zahlzeit-Fassung 8
+// Zahlzeit-Fassung 9
 // Hält die Programmdateien für den Betrieb ohne Internet bereit, sonst nichts: Anfragen an
 // andere Adressen gehen unverändert ins Netz und werden nie abgelegt.
 //
@@ -6,7 +6,7 @@
 // Passt eine nicht, war das Hochladen noch nicht fertig: Dann gilt die neue Version nicht, und
 // die alte bleibt vollständig in Betrieb.
 
-const FASSUNG = 8;
+const FASSUNG = 9;
 const ABLAGE = `zahlzeit-${FASSUNG}`;
 const DATEIEN = [
   'index.html', 'stil.css', 'app.js', 'rechnen.js', 'tresor.js', 'speicher.js',

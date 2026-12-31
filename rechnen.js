@@ -1,4 +1,4 @@
-// Zahlzeit-Fassung 8
+// Zahlzeit-Fassung 9
 // Rechenregeln von Zahlzeit.
 // Greift nicht auf die Seite oder die Uhr zu: «heute», Zeitpunkt und neue IDs werden übergeben.
 // Beträge sind ganze Rappen, Kalenderdaten Texte wie 2027-01-31, Monate Texte wie 2027-01.

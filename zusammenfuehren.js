@@ -1,4 +1,4 @@
-// Zahlzeit-Fassung 8
+// Zahlzeit-Fassung 9
 // Führt zwei Datenbestände zusammen, ohne Netz, Uhr und Seite.
 //
 // Je Eintrag gilt die neuere Änderung. Das Ergebnis ist jedem Ausgangsbestand überlegen:

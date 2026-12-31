@@ -1,4 +1,4 @@
-// Zahlzeit-Fassung 8
+// Zahlzeit-Fassung 9
 // Rechnet für den Assistenten: Was fällt auf, was kommt immer wieder, was ist nicht zugeordnet?
 // Reine Funktionen wie in «rechnen.js»: Daten, Monat, «heute» und Zeitpunkt werden übergeben.
 // Das Ergebnis wird immer neu gerechnet und nie gespeichert. Daten ändern nur «ordneZu» und
@@ -367,12 +367,16 @@ export function statistik(daten, monat, anzahl, heute) {
 // ---------- Noch nicht zugeordnet ----------
 
 // Ausgaben aus Rechnungen zählen beim Anteil mit. Zuordnen lassen sie sich nur in der Rechnung.
-export function nichtZugeordnete(daten, monat) {
+// «zusatz» sind Vorschläge der KI je Kennung. Sie gelten nur, wo es keinen eigenen Vorschlag gibt.
+export function nichtZugeordnete(daten, monat, zusatz = new Map()) {
   const ausgaben = ausgabenIn(daten, zwoelfMonate(monat));
   const { gueltig } = kategorienVon(daten);
   const buchungen = ausgaben.filter((b) => gueltig(b.kategorie) === OHNE_ZUORDNUNG);
   const [gesamt, betrag] = [summe(ausgaben), summe(buchungen)];
   const regeln = neueRegeln(daten);
+  const ziele = zielkategorien(daten);
+  const zusaetzlich = (schluessel) => (ziele.includes(zusatz.get(schluessel))
+    ? { kategorie: zusatz.get(schluessel), grund: 'von der KI, bitte prüfen' } : null);
   const zuzuordnen = (b) => b.art === 'ausgabe' && !b.rechnungId && gueltig(b.kategorie) === OHNE_ZUORDNUNG;
   // Aus allen Monaten, denn so viele wechseln beim Zuordnen.
   const alle = gruppiereNach(aktive(daten.buchungen).filter(zuzuordnen), regeln.gruppeVon);
@@ -384,12 +388,13 @@ export function nichtZugeordnete(daten, monat) {
         schluessel, name: istKettenregel(schluessel) ? kettenname : name, betrag: summe(liste), buchungen: liste,
         anzahl: alle.get(schluessel).length,
         namen: [...jeName].map(([id, saetze]) => ({ schluessel: id, name: haendlerVon(saetze[0]) })),
-        vorschlag: gemeinsamerVorschlag(daten, regeln, [...jeName.values()]),
+        vorschlag: gemeinsamerVorschlag(daten, regeln, [...jeName.values()]) ?? zusaetzlich(schluessel),
       };
     }).sort((a, b) => b.betrag - a.betrag || a.name.localeCompare(b.name));
   return {
     gesamt, betrag, anteil: formatAnteil(betrag, gesamt), buchungen,
     haendler: haendler.slice(0, HAENDLER_HOECHSTENS), vorschlaege: haendler.filter((h) => h.vorschlag),
+    ohneVorschlag: haendler.filter((h) => !h.vorschlag),
   };
 }
 

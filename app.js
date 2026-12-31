@@ -1,4 +1,4 @@
-// Zahlzeit-Fassung 8
+// Zahlzeit-Fassung 9
 // Anzeige, Eingaben und Sperren von Zahlzeit.
 // Eingaben des Benutzers gelangen nur als Text auf die Seite, siehe «el».
 
@@ -34,8 +34,8 @@ import {
   AbgleichFehler, gleicheAb, leseZugang, neuesGithub, oeffneOnline, waehleStand,
 } from './abgleich.js';
 import {
-  FRAGE_HOECHSTENS, KI_FRIST_MS, KiFehler, ZU_LANGE, frageKi, leseKiSchluessel, stelleFrageZusammen,
-  vorschauTeile,
+  FRAGE_HOECHSTENS, HAENDLER_JE_ANFRAGE, KI_FRIST_MS, KiFehler, ZU_LANGE, frageKi, leseKiSchluessel,
+  leseZuordnung, stelleFrageZusammen, stelleZuordnungZusammen, vielleichtPerson, vorschauTeile,
 } from './ki.js';
 import {
   ANMELDEFRIST_MS, GmailFehler, KANAL, anmeldeAdresse, ladeAnhang, leseClientId, leseRueckkehr,
@@ -96,7 +96,11 @@ function leeresGmail() {
 }
 
 function leereKi() {
-  return { text: '', abbruch: null, antwort: null, fehler: null };
+  return {
+    text: '', abbruch: null, antwort: null, fehler: null,
+    // «ordnet» heisst: Die laufende Anfrage holt Kategorien. «vorschlaege» sind sie je Kennung.
+    ordnet: false, ordnungsFehler: null, ergebnis: null, vorschlaege: new Map(),
+  };
 }
 
 // ---------- Bausteine ----------
@@ -823,6 +827,7 @@ function zeigeKi() {
   document.querySelector('.ki')?.replaceWith(
     zustand.bereich === 'mehr' ? zeichneKiEinstellung() : zeichneKiFrage(),
   );
+  document.querySelector('.zuordnen')?.replaceWith(zeichneZuordnen());
 }
 
 // Der Schlüssel ist ein eigener verschlüsselter Eintrag, nie Teil der Daten. Null löscht ihn.
@@ -844,14 +849,15 @@ function richteKiEin() {
   const verstanden = el('input', { type: 'checkbox', autocomplete: 'off' });
   const schluessel = el('input', { type: 'password', autocomplete: 'off' });
   zeigeDialog({
-    titel: 'Fragen an die KI einrichten',
+    titel: 'KI einrichten',
     ok: 'Einschalten',
     inhalt: [
       el('p', {}, 'Mit jeder Frage gehen Summen aus Zahlzeit an die Firma Anthropic in den USA: Einnahmen, '
-        + 'Ausgaben je Kategorie samt deren Namen, Budgets und die Jahressumme des Wiederkehrenden. Einzelne '
-        + 'Buchungen, Händler und Notizen gehen nie mit.'),
+        + 'Ausgaben je Kategorie samt deren Namen, Budgets und die Jahressumme des Wiederkehrenden.'),
+      el('p', {}, 'Lässt du die KI Buchungen aus «Sonstiges» zuordnen, gehen die Namen der gewählten Händler '
+        + 'und deiner Kategorien hinaus, ohne Beträge. Notizen und Kontonummern gehen nie mit.'),
       el('p', {}, 'Anthropic bewahrt sie bei diesem Modell in der Regel 30 Tage auf.'),
-      el('p', {}, 'Jede Frage kostet und wird über dein eigenes Anthropic-Konto verrechnet. Empfehlung: in '
+      el('p', {}, 'Jede Anfrage kostet und wird über dein eigenes Anthropic-Konto verrechnet. Empfehlung: in '
         + 'der Anthropic Console ein tiefes Ausgabenlimit setzen.'),
       beschriftet('Das ist mir klar', verstanden),
       beschriftet('Schlüssel von Anthropic', schluessel, 'Bleibt verschlüsselt auf diesem Gerät. Ob er '
@@ -889,11 +895,12 @@ function zeigeFrageVorschau() {
       ]),
     ],
     // Ohne zu warten: Der Dialog schliesst sich, «Abbrechen» steht danach auf der Seite.
-    beiOk: () => { sendeFrage(koerper); },
+    beiOk: () => { sendeAnKi(koerper, false, (antwort) => ({ antwort })); },
   });
 }
 
-async function sendeFrage(koerper) {
+// Eine Anfrage nach der andern. «verwerte» macht aus der Antwort den neuen Stand.
+async function sendeAnKi(koerper, ordnet, verwerte) {
   if (zustand.ki.abbruch) return;
   const { tresor } = zustand;
   const abbruch = new AbortController();
@@ -904,15 +911,16 @@ async function sendeFrage(koerper) {
     Object.assign(zustand.ki, { abbruch: null, ...stand });
     zeigeKi();
   };
-  Object.assign(zustand.ki, { abbruch, antwort: null, fehler: null });
+  const fehlerfeld = ordnet ? 'ordnungsFehler' : 'fehler';
+  Object.assign(zustand.ki, { abbruch, ordnet, [fehlerfeld]: null, [ordnet ? 'ergebnis' : 'antwort']: null });
   zeigeKi();
   try {
     // Erst jetzt gelesen: Ein anderes Fenster kann die KI ausgeschaltet haben.
     const schluessel = await liesKiSchluessel(tresor);
     if (!schluessel) throw new KiFehler('aus');
-    setze({ antwort: await frageKi(schluessel, koerper, netz, abbruch.signal) });
+    setze(verwerte(await frageKi(schluessel, koerper, netz, abbruch.signal)));
   } catch (fehler) {
-    setze({ fehler });
+    setze({ [fehlerfeld]: fehler });
   } finally {
     clearTimeout(frist);
   }
@@ -923,8 +931,67 @@ function kostenText(kosten) {
   return kosten < 0.001 ? 'Kostet weniger als 0.001 USD.' : `Kostet ungefähr ${kosten.toFixed(3)} USD.`;
 }
 
+const kiFehlerText = (fehler) => el('p', { klasse: 'fehler', role: 'alert' }, fehler instanceof KiFehler
+  ? fehler.message : 'Das hat nicht geklappt. Es kam keine Antwort.');
+
+// Wählt die Händler aus, deren Namen an die KI gehen. Gespeichert wird dabei nichts.
+function frageKiZuordnung(haendler) {
+  const angefragt = haendler.slice(0, HAENDLER_JE_ANFRAGE);
+  const gewaehlte = new Set(angefragt.filter((h) => !vielleichtPerson(h.name)));
+  zeigeDialog({
+    titel: 'Diese Namen gehen an die KI',
+    ok: 'Vorschläge holen',
+    inhalt: [
+      el('p', {}, 'An Anthropic in den USA gehen nur die gewählten Namen und die Namen deiner Kategorien, keine '
+        + 'Beträge, Daten oder Notizen. Das kostet über dein Anthropic-Konto.'),
+      el('p', {}, 'Nimm den Haken bei Privatpersonen weg. Namen mit Komma sind darum schon abgewählt.'),
+      ...(haendler.length > angefragt.length
+        ? [leer(`Die ${HAENDLER_JE_ANFRAGE} grössten von ${haendler.length}, der Rest beim nächsten Mal.`)] : []),
+      ...angefragt.map((h) => zeichneHaken(`ki ${h.schluessel}`, h.name, gewaehlte.has(h),
+        (gewaehlt) => gewaehlte[gewaehlt ? 'add' : 'delete'](h))),
+    ],
+    beiOk: () => {
+      const gesendete = angefragt.filter((h) => gewaehlte.has(h));
+      const koerper = stelleZuordnungZusammen(zustand.daten, gesendete);
+      sendeAnKi(koerper, true, (antwort) => {
+        const neue = leseZuordnung(zustand.daten, gesendete, antwort);
+        return {
+          vorschlaege: new Map([...zustand.ki.vorschlaege, ...neue]),
+          ergebnis: { gefunden: neue.size, gefragt: gesendete.length, kosten: antwort.kosten },
+        };
+      });
+    },
+  });
+}
+
+// Der Teil «Noch nicht zugeordnet» im Assistenten, samt Vorschlägen der KI.
+function zeichneZuordnen() {
+  return el('section', { klasse: 'stapel zuordnen' }, el('h2', {}, 'Noch nicht zugeordnet'),
+    ...zeichneNichtZugeordnete(nichtZugeordnete(zustand.daten, zustand.monat, zustand.ki.vorschlaege)));
+}
+
+function zeichneKiZuordnung(ohneVorschlag) {
+  const { abbruch, ordnet, ordnungsFehler, ergebnis } = zustand.ki;
+  if (!zustand.kiEin) {
+    return ohneVorschlag.length ? [leer('Die KI kann für diese Händler Kategorien vorschlagen, du bestätigst nur noch.'),
+      el('div', { klasse: 'knoepfe' }, knopf('KI einrichten', richteKiEin))] : [];
+  }
+  if (abbruch && ordnet) {
+    return [el('p', { role: 'status' }, 'Die KI sucht Kategorien …'),
+      el('div', { klasse: 'knoepfe' }, knopf('KI abbrechen', () => abbruch.abort()))];
+  }
+  return [
+    ergebnis ? el('p', { role: 'status' }, `Die KI hat für ${ergebnis.gefunden} von ${ergebnis.gefragt} Händlern einen `
+      + `Vorschlag. Gespeichert wird erst, was du bestätigst. ${kostenText(ergebnis.kosten)}`) : null,
+    ordnungsFehler ? kiFehlerText(ordnungsFehler) : null,
+    ohneVorschlag.length && !abbruch ? el('div', { klasse: 'knoepfe' },
+      knopf('KI-Vorschläge holen', () => frageKiZuordnung(ohneVorschlag))) : null,
+  ];
+}
+
 function zeichneKiFrage() {
-  const { text, abbruch, antwort, fehler } = zustand.ki;
+  const { text, ordnet, antwort, fehler } = zustand.ki;
+  const abbruch = ordnet ? null : zustand.ki.abbruch;
   const abschnitt = (...inhalt) => el('section', { klasse: 'stapel ki' }, el('h2', {}, 'Frage an die KI'), ...inhalt);
   if (!zustand.kiEin) {
     return abschnitt(leer('Freiwillig: eigene Fragen zu deinen Summen stellen, ausgeschaltet.'),
@@ -940,8 +1007,7 @@ function zeichneKiFrage() {
       ? [knopf('Abbrechen', () => abbruch.abort())]
       : [knopf('Vorschau', () => versuche(zeigeFrageVorschau), 'haupt'), knopf('Ausschalten', frageKiAusschalten)])),
     abbruch ? el('p', { role: 'status' }, 'Warte auf die Antwort …') : null,
-    fehler ? el('p', { klasse: 'fehler', role: 'alert' }, fehler instanceof KiFehler
-      ? fehler.message : 'Das hat nicht geklappt. Es kam keine Antwort.') : null,
+    fehler ? kiFehlerText(fehler) : null,
     antwort ? el('div', { klasse: 'karte stapel', role: 'status' },
       el('p', { klasse: 'notiz' }, antwort.text),
       antwort.abgeschnitten ? el('p', { klasse: 'warnung' }, 'Die Antwort war zu lang und ist abgeschnitten.') : null,
@@ -2124,7 +2190,7 @@ function zeichneAssistent() {
     abschnitt('Das fällt auf', zeichneAuffaelliges(vergleiche(daten, monat, heute()), regelmaessige)),
     abschnitt('Kommt immer wieder', zeichneRegelmaessige(regelmaessige)),
     abschnitt('Verlauf', zeichneVerlauf(verlauf(daten, monat))),
-    abschnitt('Noch nicht zugeordnet', zeichneNichtZugeordnete(nichtZugeordnete(daten, monat))),
+    zeichneZuordnen(),
     zeichneKiFrage(),
   ];
 }
@@ -2193,12 +2259,13 @@ function zeichneVerlauf(monate) {
   balken(betrag, hoechster)))))];
 }
 
-function zeichneNichtZugeordnete({ gesamt, betrag, anteil, buchungen, haendler, vorschlaege }) {
+function zeichneNichtZugeordnete({ gesamt, betrag, anteil, buchungen, haendler, vorschlaege, ohneVorschlag }) {
   if (!gesamt) return [leer(BUCHUNGEN_FEHLEN)];
   const text = `Sonstiges: ${formatBetrag(betrag)} von ${formatBetrag(gesamt)}, ${anteil} aller Ausgaben`;
   return [
     leer(`Zwölf Monate bis und mit ${formatMonat(zustand.monat)}`),
     buchungen.length ? aufklappbar([text], () => [buchungsListe(buchungen)]) : el('p', {}, text),
+    ...zeichneKiZuordnung(ohneVorschlag),
     vorschlaege.length ? el('div', { klasse: 'knoepfe' },
       knopf('Alle Vorschläge übernehmen', () => frageVorschlaege(vorschlaege), 'haupt')) : null,
     ...(haendler.length ? haendler.map(zeichneNichtZugeordneten) : [leer('Hier ist kein Händler mehr zuzuordnen.')]),
@@ -2208,26 +2275,36 @@ function zeichneNichtZugeordnete({ gesamt, betrag, anteil, buchungen, haendler, 
 const AUSZUG_GESPERRT = 'Es sind Buchungen aus dem letzten Kontoauszug dabei. Er lässt sich danach nicht mehr '
   + 'als Ganzes zurücknehmen.';
 
-// Ein Ja ordnet alles zu, was noch gewählt ist, und lernt es.
+// Je Händler bestätigen, die Kategorie ändern oder abwählen. Ein Ja ordnet alles Gewählte zu und lernt es.
 function frageVorschlaege(vorschlaege) {
   const gewaehlte = new Set(vorschlaege);
+  const ziele = zielkategorien(zustand.daten);
+  const felder = new Map(vorschlaege.map((v) => {
+    const eigene = zustand.wahlen.get(v.schluessel)?.kategorie;
+    const feld = kategorieAuswahl(ziele, ziele.includes(eigene) ? eigene : v.vorschlag.kategorie);
+    feld.setAttribute('aria-label', `Kategorie für ${v.name}`);
+    return [v, feld];
+  }));
   const auszug = letzterAuszug(zustand.daten);
   const sperrt = auszug && !auszug.gesperrt
     && vorschlaege.some((v) => v.buchungen.some((b) => b.auszug === auszug.id));
   zeigeDialog({
     titel: 'Alle Vorschläge übernehmen?',
     inhalt: [
+      el('p', {}, 'Stimmt eine Kategorie nicht, wähle eine andere oder nimm den Haken weg.'),
       el('p', {}, 'Das gilt für alle Monate und auch für künftige Kontoauszüge.'),
       ...(sperrt ? [el('p', {}, AUSZUG_GESPERRT)] : []),
-      ...vorschlaege.map((v) => zeichneHaken(`vorschlag ${v.schluessel}`,
-        `${istKettenregel(v.schluessel) ? 'alle ' : ''}${v.name}: ${kategorieName(v.vorschlag.kategorie)}, `
+      ...vorschlaege.map((v) => el('div', { klasse: 'stapel' }, zeichneHaken(`vorschlag ${v.schluessel}`,
+        `${istKettenregel(v.schluessel) ? 'alle ' : ''}${v.name}: ${formatBetrag(v.betrag)}, `
           + anzahlText(v.anzahl, 'Buchung', 'Buchungen'),
-        true, (gewaehlt) => gewaehlte[gewaehlt ? 'add' : 'delete'](v))),
+        true, (gewaehlt) => gewaehlte[gewaehlt ? 'add' : 'delete'](v)), felder.get(v))),
     ],
     ok: 'Zuordnen',
     beiOk: async () => {
       if (!gewaehlte.size) throw new EingabeFehler('Bitte mindestens einen Vorschlag wählen.');
-      const anzahl = await aendere((daten, werk) => uebernehmeVorschlaege(daten, [...gewaehlte], werk));
+      const bestaetigte = [...gewaehlte].map((v) => (
+        { schluessel: v.schluessel, vorschlag: { kategorie: felder.get(v).value } }));
+      const anzahl = await aendere((daten, werk) => uebernehmeVorschlaege(daten, bestaetigte, werk));
       melde(`${anzahlText(anzahl, 'Ausgabe', 'Ausgaben')} neu zugeordnet.`);
     },
   });
