@@ -1,4 +1,4 @@
-// Zahlzeit-Fassung 11
+// Zahlzeit-Fassung 12
 // Läuft im Anmeldefenster nach der Rückkehr von Google: reicht die Antwort an die App weiter.
 // Gespeichert oder gesendet wird hier nichts.
 

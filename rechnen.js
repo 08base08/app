@@ -1,4 +1,4 @@
-// Zahlzeit-Fassung 11
+// Zahlzeit-Fassung 12
 // Rechenregeln von Zahlzeit.
 // Greift nicht auf die Seite oder die Uhr zu: «heute», Zeitpunkt und neue IDs werden übergeben.
 // Beträge sind ganze Rappen, Kalenderdaten Texte wie 2027-01-31, Monate Texte wie 2027-01.
@@ -803,6 +803,12 @@ export function vorschau(daten, monat, heute) {
 
 // Liste für die Übersicht. Im laufenden Monat reicht sie mindestens sieben Tage voraus, bei einer
 // längeren Vorlaufzeit bis zu deren Ende.
+// Offene Rechnungen nach dem gewählten Monat, die «verpflichtungen» noch nicht zeigt.
+export function spaetere(daten, monat, heute) {
+  const gezeigte = verpflichtungen(daten, monat, heute);
+  return unbezahlte(daten).filter((r) => monatVon(r.faellig) > monat && !gezeigte.includes(r)).sort(nachFaelligkeit);
+}
+
 export function verpflichtungen(daten, monat, heute) {
   const offene = offeneRechnungen(daten, monat, heute);
   const weitere = monat === monatVon(heute)

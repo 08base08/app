@@ -1,4 +1,4 @@
-// Zahlzeit-Fassung 11
+// Zahlzeit-Fassung 12
 // Liest einen Kontoauszug der ZKB (CSV) und wertet ihn aus.
 // Reine Funktionen wie in «rechnen.js»: Text, Daten, Zeitpunkt und neue IDs werden übergeben.
 // Fehlermeldungen nennen nur die Zeile und die Art des Fehlers, nie den Inhalt.

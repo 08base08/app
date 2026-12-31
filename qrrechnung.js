@@ -1,4 +1,4 @@
-// Zahlzeit-Fassung 11
+// Zahlzeit-Fassung 12
 // Deutet den Text eines Schweizer QR-Codes und eines PDF und baut die Kalenderdatei.
 // Greift nicht auf die Seite, das Netz oder die Uhr zu: Tag und Uhrzeit werden übergeben.
 // Alles Gelesene ist fremder Text. Er wird gekürzt und nur als Text weitergegeben.

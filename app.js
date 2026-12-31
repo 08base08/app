@@ -1,4 +1,4 @@
-// Zahlzeit-Fassung 11
+// Zahlzeit-Fassung 12
 // Anzeige, Eingaben und Sperren von Zahlzeit.
 // Eingaben des Benutzers gelangen nur als Text auf die Seite, siehe «el».
 
@@ -11,7 +11,7 @@ import {
   merkeMail, monatsStand, nimmZahlungZurueck,plusMonate, pruefeDaten, speichereBuchung, speichereBudget,
   speichereRechnung, sucheBuchungen, uebernehmeVormonat, ueberfaellige, verpflichtungen,
   buchungenAlsTabelle, istSicherungFaellig, jahreMitBuchungen, letzteSicherung, merkeSicherung, setzeSparziel,
-  sparziel, zeitNach,
+  spaetere, sparziel, zeitNach,
 } from './rechnen.js';
 import {
   PASSWORT_MINDESTLAENGE, TresorFehler, entschluessle, leseSicherung, neuerTresor, oeffne,
@@ -43,6 +43,7 @@ import {
   neuerState, sucheMails,
 } from './gmail.js';
 
+const FASSUNG = 12;
 const SPERRE_NACH_MS = 5 * 60 * 1000;
 const ABGLEICH_NACH_MS = 3000;
 // Antwortet GitHub so lange nicht, darf ein neuer Abgleich den alten ablösen.
@@ -54,6 +55,7 @@ const BEREICHE = {
   uebersicht: ['Übersicht', zeichneUebersicht],
   rechnungen: ['Rechnungen', zeichneRechnungen],
   buchungen: ['Buchungen', zeichneBuchungen],
+  statistik: ['Statistik', () => [el('h1', {}, 'Statistik'), ...zeichneStatistik()]],
   budget: ['Budget', zeichneBudget],
   mehr: ['Mehr', zeichneMehr],
 };
@@ -81,7 +83,7 @@ function leereZustand() {
     abbruch: null, seit: 0, um: null, abgleichFehler: null, hinweise: [],
     bereich: 'uebersicht', monat: monatVon(heute()), tag: null,
     filter: 'offen', ansicht: 'liste', zeitraum: 'monat', gruppe: 'kategorie', suche: '',
-    uebersicht: 'monat', statistikMonate: '12', statistikKategorie: '',
+    statistikMonate: '12', statistikKategorie: '',
     // Kontoauszug in der Vorschau und was beim letzten Übernehmen herauskam.
     einlesen: null, ergebnis: null,
     // Im Assistenten Gewähltes je Händler, damit es beim Neuzeichnen stehen bleibt.
@@ -1590,14 +1592,11 @@ function zeichneDringende(dringende, tag) {
         () => geheZu({ bereich: 'rechnungen', filter: 'offen', monat: monatVon(tag) }))));
 }
 
-const UEBERSICHTEN = [['monat', 'Monat'], ['statistik', 'Statistik']];
 
 function zeichneUebersicht() {
-  const { uebersicht } = zustand;
   return [
     el('h1', {}, 'Übersicht'),
-    umschalter('Ansicht', UEBERSICHTEN, uebersicht, (wert) => waehle({ uebersicht: wert })),
-    ...(uebersicht === 'statistik' ? zeichneStatistik() : zeichneMonatsUebersicht()),
+    ...zeichneMonatsUebersicht(),
   ];
 }
 
@@ -1659,6 +1658,7 @@ function zeichneMonatsUebersicht() {
   const stand = monatsStand(daten, monat, tag);
   const budget = budgetStand(daten, monat);
   const pflichten = verpflichtungen(daten, monat, tag).filter((r) => !obenGezeigte.includes(r));
+  const spaeter = spaetere(daten, monat, tag);
   const letzte = buchungenImMonat(daten, monat).slice(0, 5);
   const fehlbetrag = stand.ueberschuss < 0;
   const regelmaessige = findeRegelmaessige(daten, tag);
@@ -1699,7 +1699,9 @@ function zeichneMonatsUebersicht() {
         el('h2', {}, 'Bevorstehende Verpflichtungen'),
         pflichten.length
           ? el('ul', { klasse: 'stapel' }, ...pflichten.map((r) => rechnungsKarte(r, tag)))
-          : leer(obenGezeigte.length ? 'Keine weiteren offenen Rechnungen.' : 'Keine offenen Rechnungen.')),
+          : leer(obenGezeigte.length ? 'Keine weiteren offenen Rechnungen.' : 'Keine offenen Rechnungen.'),
+        spaeter.length ? knopf(`${anzahlText(spaeter.length, 'Rechnung', 'Rechnungen')} später fällig`,
+          () => geheZu({ bereich: 'rechnungen', filter: 'offen' })) : null),
       el('section', { klasse: 'stapel' },
         el('h2', {}, 'Letzte Buchungen'),
         letzte.length ? buchungsListe(letzte) : leer('Noch keine Buchungen in diesem Monat.'))),
@@ -1887,6 +1889,9 @@ function zeichneRechnungen() {
     bezahlt: `Bezahlt im ${formatMonat(monat)}`,
   };
   const liste = inhalt[filter]();
+  const spaeter = filter === 'offen' ? spaetere(daten, monat, tag) : [];
+  const karten = (rechnungen) => el('ul', { klasse: 'stapel raster' },
+    ...rechnungen.map((r) => rechnungsKarte(r, tag, rechnungsKnoepfe(r))));
   return [
     el('div', { klasse: 'zeile' },
       el('h1', {}, 'Rechnungen'),
@@ -1898,10 +1903,8 @@ function zeichneRechnungen() {
     umschalter('Filter', [['offen', 'Offen'], ['ueberfaellig', 'Überfällig'], ['bezahlt', 'Bezahlt']],
       filter, (wert) => waehle({ filter: wert })),
     leer(erklaerung[filter]),
-    liste.length
-      ? el('ul', { klasse: 'stapel raster' },
-        ...liste.map((r) => rechnungsKarte(r, tag, rechnungsKnoepfe(r))))
-      : leer('Keine Rechnungen.'),
+    liste.length ? karten(liste) : leer('Keine Rechnungen.'),
+    ...(spaeter.length ? [el('h2', {}, 'Später fällig'), karten(spaeter)] : []),
   ];
 }
 
@@ -2037,6 +2040,10 @@ function bearbeiteRechnung(rechnung, vorlage = null, mail = null) {
         if (mail) merkeMail(daten, mail, 'uebernommen', werk);
         return satz;
       });
+      // Eine neue Rechnung soll immer gleich zu sehen sein.
+      if (!rechnung) {
+        waehle({ filter: 'offen', ...(monatVon(gespeichert.faellig) < zustand.monat && { monat: monatVon(heute()) }) });
+      }
       melde(`Rechnung gespeichert, fällig am ${formatDatum(gespeichert.faellig)}.`);
       if (vorlage) await zeigeKalender(gespeichert, true);
     },
@@ -2971,7 +2978,12 @@ function zeichneMehr() {
           }))),
         el('h2', {}, 'Sperren'),
         leer('Zahlzeit sperrt sich nach 5 Minuten ohne Eingabe selbst.'),
-        el('div', { klasse: 'knoepfe' }, knopf('Jetzt sperren', sperre)))),
+        el('div', { klasse: 'knoepfe' }, knopf('Jetzt sperren', sperre)),
+        el('h2', {}, 'Version'),
+        leer(`Du benutzt die Fassung ${FASSUNG}.`),
+        el('div', { klasse: 'knoepfe' }, AM_COMPUTER
+          ? knopf('Zahlzeit neu laden', () => window.location.reload())
+          : knopf('Nach neuer Version suchen', () => versuche(sucheNeueVersion))))),
   ];
 }
 
@@ -3134,6 +3146,19 @@ function frageErsetzen(neue) {
 
 // ---------- Start ----------
 
+let anmeldung = null;
+
+async function sucheNeueVersion() {
+  if (!anmeldung) throw new EingabeFehler('Das geht hier nicht. Bitte Zahlzeit ganz schliessen und neu öffnen.');
+  try {
+    await anmeldung.update();
+  } catch {
+    throw new EingabeFehler('Keine Verbindung oder die neue Version ist noch nicht vollständig. Bitte später nochmals.');
+  }
+  melde(anmeldung.installing || anmeldung.waiting
+    ? 'Eine neue Version wird geladen. Gleich erscheint oben «Neu laden».' : 'Du hast die neuste Version.');
+}
+
 // Hält die App auf dem iPhone ohne Internet bereit. Am Computer liefert «start.py» die Dateien.
 async function richteOfflineEin() {
   if (AM_COMPUTER || !navigator.serviceWorker) return;
@@ -3150,17 +3175,21 @@ async function richteOfflineEin() {
       }));
     hole('neuerung').hidden = false;
   };
-  const anmeldung = await helfer.register('sw.js', { updateViaCache: 'none' });
+  anmeldung = await helfer.register('sw.js', { updateViaCache: 'none' });
   biete(anmeldung.waiting);
-  anmeldung.addEventListener('updatefound', () => {
+  const beobachte = () => {
     const neuer = anmeldung.installing;
-    neuer.addEventListener('statechange', () => { if (neuer.state === 'installed') biete(neuer); });
-  });
+    neuer?.addEventListener('statechange', () => { if (neuer.state === 'installed') biete(neuer); });
+  };
+  beobachte();
+  anmeldung.addEventListener('updatefound', beobachte);
 }
 
 // Zurück in der App oder wieder mit Internet: abgleichen, wenn nicht gesperrt.
 function kehreZurueck() {
   pruefeZeit();
+  // Das iPhone lässt die App oft tagelang offen, darum auch hier nach einer neuen Version sehen.
+  if (document.visibilityState === 'visible') anmeldung?.update().catch(() => {});
   if (zustand.tresor && document.visibilityState === 'visible') planeAbgleich(300);
 }
 

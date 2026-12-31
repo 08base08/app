@@ -1,4 +1,4 @@
-// Zahlzeit-Fassung 11
+// Zahlzeit-Fassung 12
 // Fragen an die KI von Anthropic und Kategorien für Händler in «Sonstiges». Bei einer Frage gehen
 // nur Summen hinaus, für die Kategorien nur Namen von Händlern und Kategorien, nie Beträge.
 // Der Netzzugriff «netz» wird übergeben, die Prüfseite stellt Anthropic damit nach.

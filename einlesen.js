@@ -1,4 +1,4 @@
-// Zahlzeit-Fassung 11
+// Zahlzeit-Fassung 12
 // Sucht QR-Codes in einem Bild oder PDF. Die Datei bleibt im Speicher dieses Geräts.
 // Die fremden Bausteine aus «fremd» werden erst beim ersten Einlesen geladen.
 

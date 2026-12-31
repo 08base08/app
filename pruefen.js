@@ -1,4 +1,4 @@
-// Zahlzeit-Fassung 11
+// Zahlzeit-Fassung 12
 // Rechnet die Punkte unter «Fertig, wenn» im Browser nach, mit erfundenen Daten.
 // Gespeichert wird nur in einer eigenen Testdatenbank, die danach gelöscht wird.
 
@@ -2779,6 +2779,30 @@ async function pruefeAppMitAbo() {
   });
 }
 
+// ---------- Rechnungen aus späteren Monaten ----------
+
+async function pruefeAppMitSpaeteren() {
+  const daten = leereDaten(ZEIT);
+  const uhr = () => new Date(2026, 11, 31, 10, 0);
+  await mitApp(neuesTestGithub(), { daten, zugang: testZugang(true), basis: daten, uhr }, async (app) => {
+    const erfasse = async (name, faellig) => {
+      app.klicke('Rechnung erfassen');
+      app.bestaetige(name, '50', faellig);
+      await app.dialogZu();
+      return app.text().includes(name);
+    };
+    app.klicke('Rechnungen');
+    gleich('App: Am 31. Dezember erfasst, Mitte Januar fällig: sofort zu sehen', await erfasse('Januar AG', '2027-01-20'), true);
+    gleich('App: Sie steht unter «Später fällig»', app.text().includes('Später fällig'), true);
+    app.klicke('Bezahlt');
+    gleich('App: Auch aus «Bezahlt» heraus erfasst zu sehen', await erfasse('Maerz AG', '2027-03-20'), true);
+    app.klicke('Übersicht');
+    app.klicke('2 Rechnungen später fällig');
+    gleich('App: Die Übersicht führt zu den späteren Rechnungen',
+      ['Januar AG', 'Maerz AG'].map((name) => app.text().includes(name)), [true, true]);
+  });
+}
+
 // ---------- Sparziel, Erinnerung an die Sicherung und Tabelle ----------
 
 async function pruefeMerker() {
@@ -3252,7 +3276,6 @@ async function pruefeAppMitStatistik() {
   }, async (app) => {
     const { inhalt } = app;
     const vorher = String((await app.speicher.lies()).iv);
-    app.klicke('Übersicht');
     app.klicke('Statistik');
     const [grosse, kleine] = [...inhalt.querySelectorAll('.saeulen')];
     gleich('App: Statistik zeigt drei Monate mit zwei Säulen, Höhen im Verhältnis',
@@ -3280,7 +3303,7 @@ async function pruefeAppMitStatistik() {
     app.klicke('6 Monate');
     app.klicke('Jahr 2026');
     gleich('App: Statistik ansehen speichert nichts', String((await app.speicher.lies()).iv), vorher);
-    app.klicke('Monat');
+    app.klicke('Übersicht');
     gleich('App: Zurück zur Monatsübersicht', app.text().includes('Letzte Buchungen'), true);
   });
 }
@@ -3299,7 +3322,7 @@ async function pruefeAlles() {
     pruefeAssistentVergleich, pruefeAssistentRegelmaessig, pruefeAssistentZuordnen,
     pruefeEinmalZuordnen, pruefeEinmalZuordnenRand, pruefeVersionDrei, pruefeBestaetigen, pruefeVieleRegeln,
     pruefeAppMitAssistent, pruefeAppMitHaken, pruefeAppMitVielenUndOhneBuchungen,
-    pruefeQrRechnung, pruefeErinnern, pruefeAppMitRechnungen, pruefeKi, pruefeAppMitKi, pruefeAppMitKiZuordnung, pruefeAppMitAbo, pruefeMerker, pruefeAppMitMerkern,
+    pruefeQrRechnung, pruefeErinnern, pruefeAppMitRechnungen, pruefeKi, pruefeAppMitKi, pruefeAppMitKiZuordnung, pruefeAppMitAbo, pruefeAppMitSpaeteren, pruefeMerker, pruefeAppMitMerkern,
     pruefeGmail, pruefeAppMitGmail, pruefeStatistik, pruefeAppMitStatistik,
   ]) {
     try {
