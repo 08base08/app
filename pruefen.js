@@ -1,11 +1,12 @@
-// Zahlzeit-Fassung 4
+// Zahlzeit-Fassung 5
 // Rechnet die Punkte unter «Fertig, wenn» im Browser nach, mit erfundenen Daten.
 // Gespeichert wird nur in einer eigenen Testdatenbank, die danach gelöscht wird.
 
 import {
   EingabeFehler, aktive, auswertung, bezahleRechnung, budgetStand, faelligkeit, folgeZustand,
-  formatBetrag, leereDaten, leseBetrag, loescheBuchung, loescheRechnung, monatsStand,
-  nimmZahlungZurueck, pruefeDaten, speichereBuchung, speichereBudget, speichereRechnung, uebernehmeVormonat, vorschau,
+  formatBetrag, formatMonat, leereDaten, leseBetrag, loescheBuchung, loescheRechnung,
+  monatVon, monatsStand, nimmZahlungZurueck, plusMonate, plusTage, pruefeDaten, speichereBuchung,
+  speichereBudget, speichereRechnung, uebernehmeVormonat, vorschau,
 } from './rechnen.js';
 import {
   DURCHGAENGE, TresorFehler, entschluessle, leseSicherung, neuerTresor, oeffne, schreibeSicherung,
@@ -21,6 +22,9 @@ import {
   NEU, WEGLASSEN, findeWiederkehrende, leseAuszug, letzterAuszug, neueWahl, nimmAuszugZurueck,
   uebernehmeAuszug,
 } from './auszug.js';
+import {
+  findeRegelmaessige, nichtZugeordnete, ordneUm, pruefeUmordnen, vergleiche, verlauf,
+} from './assistent.js';
 import {
   gitSha,gleicheAb, leseZugang, neuesGithub, oeffneOnline, waehleStand,
 } from './abgleich.js';
@@ -1047,7 +1051,7 @@ async function mitApp(github, { daten, zugang, basis }, arbeit) {
   const finde = (text) => [...rahmen.querySelectorAll('button'), ...dialog.querySelectorAll('button')]
     .find((k) => k.textContent === text);
   const app = {
-    speicher, tresor, dialog, finde,
+    speicher, tresor, dialog, finde, inhalt: teil('inhalt'),
     text: () => teil('inhalt').textContent,
     absaetze: () => [...teil('inhalt').querySelectorAll('p')].map((p) => p.textContent),
     klicke: (text) => {
@@ -1606,6 +1610,297 @@ async function pruefeAppMitAuszug() {
   });
 }
 
+// ---------- Assistent ----------
+
+const JUNI = '2027-06-10';
+
+function zahle(daten, haendler, kategorie, betrag, ...tage) {
+  for (const datum of tage) {
+    speichereBuchung(daten, { art: 'ausgabe', haendler, betrag, datum, kategorie, notiz: '' }, null, werk);
+  }
+}
+
+// Beispiel A aus dem Auftrag: fünf Monate bis und mit «letzter».
+function beispielA(letzter = '2027-05', filmMonate = 5) {
+  const daten = leereDaten(ZEIT);
+  for (const [haendler, kategorie, tage, jeMonat] of [
+    ['Muster Immobilien', 'Wohnen', ['01'], ['1500', '1500', '1500', '1500', '1500']],
+    ['Testfilm Abo', 'Freizeit', ['05'], ['9.90', '9.90', '9.90', '12.90', '12.90'].slice(0, filmMonate)],
+    ['Muster Telefon', 'Telefon & Internet', ['12'], ['45.20', '47.10', '44.90', '46.00', '45.50']],
+    ['Testladen Basel', 'Lebensmittel', ['08', '22'], ['100', '150', '160', '170', '240']],
+    ['Beispiel Grill', 'Essen gehen', ['03', '17'], ['', '25', '', '35', '40']],
+  ]) {
+    jeMonat.forEach((betrag, i) => {
+      if (betrag) zahle(daten, haendler, kategorie, betrag, ...tage.map((tag) => `${plusMonate(letzter, i - 4)}-${tag}`));
+    });
+  }
+  zahle(daten, 'Beispiel Grill', 'Essen gehen', '40', `${letzter}-24`);
+  zahle(daten, 'Eigenes Konto', 'Umbuchungen', '500', `${letzter}-15`);
+  return daten;
+}
+
+function pruefeAssistentVergleich() {
+  const daten = beispielA();
+  const vorher = JSON.stringify(daten);
+  gleich('Assistent: Verlauf, neuster Monat zuoberst, ohne Monate vor der ersten Buchung',
+    verlauf(daten, '2027-05').map((m) => `${m.monat} ${formatBetrag(m.betrag)}`),
+    ['2027-05 CHF 2’158.40', '2027-04 CHF 1’968.90', '2027-03 CHF 1’874.80', '2027-02 CHF 1’907.00', '2027-01 CHF 1’755.10']);
+  const jahr = auswertung(daten, '2027', 'kategorie');
+  gleich('Auswertung: Jahr 2027', [formatBetrag(jahr.gesamt), ...jahr.gruppen.map((g) => `${g.name} ${formatBetrag(g.betrag)}`)],
+    ['CHF 9’664.20', 'Wohnen CHF 7’500.00', 'Lebensmittel CHF 1’640.00', 'Essen gehen CHF 240.00',
+      'Telefon & Internet CHF 228.70', 'Freizeit CHF 55.50']);
+  const mai = vergleiche(daten, '2027-05', JUNI);
+  gleich('Assistent: Durchschnitt Februar bis April', [mai.gesamt, ...mai.kategorien].map((k) => formatBetrag(k.schnitt)),
+    ['CHF 1’916.90', 'CHF 1’500.00', 'CHF 320.00', 'CHF 40.00', 'CHF 10.90', 'CHF 46.00']);
+  gleich('Assistent: Das fällt auf', mai.auffaellige.map((k) => [k.name, k.betrag, k.schnitt, k.mehr, k.buchungen.length]),
+    [['Lebensmittel', 48000, 32000, 16000, 2], ['Essen gehen', 12000, 4000, 8000, 3]]);
+  const april = vergleiche(daten, '2027-04', JUNI);
+  gleich('Assistent: Mit April gewählt nur zwei Vergleichsmonate, kein Vergleich',
+    [april.monate, april.genug, april.auffaellige], [['2027-03', '2027-02'], false, []]);
+  gleich('Assistent: Ein laufender Monat ist erkannt',
+    ['2027-05-31', '2027-06-01'].map((tag) => vergleiche(daten, '2027-05', tag).bisher), [true, false]);
+  gleich('Assistent: Ansehen ändert die Daten nicht, sie bleiben gültig',
+    [JSON.stringify(daten) === vorher, JSON.stringify(pruefeDaten(daten)) === vorher], [true, true]);
+
+  const faelltAuf = (bisher, neu) => {
+    const d = leereDaten(ZEIT);
+    zahle(d, 'Test', 'Wohnen', bisher, '2027-01-02', '2027-02-02', '2027-03-02', '2027-04-02');
+    zahle(d, 'Test', 'Wohnen', neu, '2027-05-02');
+    return vergleiche(d, '2027-05', JUNI).auffaellige.length;
+  };
+  gleich('Assistent: Grenze bei CHF 50', [faelltAuf('100', '150'), faelltAuf('100', '149.99')], [1, 0]);
+  gleich('Assistent: Grenze bei 20 %', [faelltAuf('1000', '1200'), faelltAuf('1000', '1199.99')], [1, 0]);
+}
+
+const eintragText = (e) => `${e.name}, ${e.wiederholung}, ${formatBetrag(e.jahr)}${e.schwankend ? ', schwankend' : ''}`;
+const totale = (daten, heute = JUNI) => {
+  const { eintraege, jahr, monat } = findeRegelmaessige(daten, heute);
+  return [eintraege.length, formatBetrag(jahr), formatBetrag(monat)];
+};
+
+function pruefeAssistentRegelmaessig() {
+  const daten = beispielA();
+  const stand = findeRegelmaessige(daten, JUNI);
+  gleich('Assistent: Kommt immer wieder, grösster Jahresbetrag zuerst', stand.eintraege.map(eintragText),
+    ['Muster Immobilien, monatlich, CHF 18’000.00', 'Muster Telefon, monatlich, CHF 546.00, schwankend',
+      'Testfilm Abo, monatlich, CHF 154.80']);
+  gleich('Assistent: Total im Jahr und im Monat', totale(daten), [3, 'CHF 18’700.80', 'CHF 1’558.40']);
+  gleich('Assistent: Teurer geworden ist nur das Testfilm Abo',
+    stand.teurere.map((t) => [t.name, t.alt, t.neu, t.seit, t.imJahr]), [['Testfilm Abo', 990, 1290, '2027-04-05', 3600]]);
+  gleich('Assistent: Ohne Zahlung im April und Mai erscheint das Abo nicht mehr',
+    findeRegelmaessige(beispielA('2027-05', 3), JUNI).eintraege.map((e) => e.name), ['Muster Immobilien', 'Muster Telefon']);
+  rechnung(daten, '600', '2027-09-01', 'jaehrlich', 'Muster Versicherung');
+  gleich('Assistent: Jährliche Rechnung zählt mit', totale(daten), [4, 'CHF 19’300.80', 'CHF 1’608.40']);
+  rechnung(daten, '1500', '2027-07-01', 'monatlich', 'Muster Immobilien');
+  gleich('Assistent: Rechnung und Zahlung beim selben Händler zählen einmal', totale(daten), [4, 'CHF 19’300.80', 'CHF 1’608.40']);
+
+  const mit = (haendler, betrag, tage, kategorie = 'Freizeit') => {
+    const d = leereDaten(ZEIT);
+    zahle(d, haendler, kategorie, betrag, ...tage);
+    return d;
+  };
+  const quartal = ['2026-11-10', '2027-02-10', '2027-05-10'];
+  gleich('Assistent: Vierteljährlich, mindestens drei Zahlungen',
+    [totale(mit('Test', '120', quartal)), totale(mit('Test', '120', quartal.slice(1)))],
+    [[1, 'CHF 480.00', 'CHF 40.00'], [0, 'CHF 0.00', 'CHF 0.00']]);
+  gleich('Assistent: Zwei Zahlungen im selben Monat wegen eines Wochenendes',
+    totale(mit('Test', '1500', ['2027-02-01', '2027-03-01', '2027-03-31', '2027-05-03'])), [1, 'CHF 18’000.00', 'CHF 1’500.00']);
+
+  const rhythmus = (...tage) => (
+    findeRegelmaessige(mit('Test', '100', tage), tage.at(-1)).eintraege[0]?.wiederholung ?? 'nichts');
+  const alle = (tage) => rhythmus('2027-01-01', plusTage('2027-01-01', tage), plusTage('2027-01-01', 2 * tage));
+  gleich('Assistent: Monatlich von 25 bis 37 Tagen', [24, 25, 37].map(alle), ['nichts', 'monatlich', 'monatlich']);
+  gleich('Assistent: 38 Tage über einen Monat hinweg sind zu viel', rhythmus('2026-12-25', '2027-01-25', '2027-03-04'), 'nichts');
+  gleich('Assistent: Im folgenden Kalendermonat ab 20 Tagen',
+    ['2027-03-03', '2027-03-04'].map((tag) => rhythmus('2027-01-12', '2027-02-12', tag)), ['nichts', 'monatlich']);
+  gleich('Assistent: Vierteljährlich von 80 bis 100 Tagen', [79, 80, 100, 101].map(alle),
+    ['nichts', 'vierteljaehrlich', 'vierteljaehrlich', 'nichts']);
+
+  const sprung = (betrag) => {
+    const d = mit('Test', '30', ['2027-03-05', '2027-04-05']);
+    zahle(d, 'Test', 'Freizeit', betrag, '2027-05-05');
+    const { eintraege, teurere } = findeRegelmaessige(d, JUNI);
+    return [eintraege.length, teurere.length];
+  };
+  gleich('Assistent: Genau ein Drittel mehr zählt noch, ein grösserer Sprung ist nur teurer geworden',
+    [sprung('40'), sprung('40.01')], [[1, 1], [0, 1]]);
+
+  const abos = mit('Test', '5', ['2027-03-05', '2027-04-05', '2027-05-05']);
+  zahle(abos, 'Test', 'Freizeit', '11', '2027-03-20', '2027-04-20', '2027-05-20');
+  gleich('Assistent: Zwei Abos beim selben Händler', totale(abos), [2, 'CHF 192.00', 'CHF 16.00']);
+  rechnung(abos, '5', '2027-07-05', 'monatlich', 'TEST');
+  gleich('Assistent: Eine Rechnung ersetzt nur das Abo mit ihrem Betrag', totale(abos), [2, 'CHF 192.00', 'CHF 16.00']);
+
+  const bezahlt = leereDaten(ZEIT);
+  let { id } = rechnung(bezahlt, '80', '2027-03-01', 'monatlich');
+  for (const tag of ['2027-03-01', '2027-04-01', '2027-05-01']) id = bezahleRechnung(bezahlt, id, tag, werk).folgeId;
+  speichereRechnung(bezahlt, {
+    empfaenger: 'Anderer Name', betrag: '80', faellig: '2027-06-01', kategorie: 'Wohnen', notiz: '', wiederholung: 'monatlich',
+  }, id, werk);
+  gleich('Assistent: Zahlungen aus derselben Rechnungsreihe zählen nicht doppelt', totale(bezahlt), [1, 'CHF 960.00', 'CHF 80.00']);
+
+  const monatlich = ['2027-03-05', '2027-04-05', '2027-05-05'];
+  gleich('Assistent: Bargeld und Umbuchungen zählen nicht',
+    [totale(mit('Bargeldbezug', '100', monatlich, 'Sonstiges'))[0], totale(mit('Test', '100', monatlich, 'Umbuchungen'))[0]], [0, 0]);
+  gleich('Assistent: Leerer Bestand', [totale(leereDaten(ZEIT)), verlauf(leereDaten(ZEIT), '2027-05'),
+    nichtZugeordnete(leereDaten(ZEIT), '2027-05').anteil, vergleiche(leereDaten(ZEIT), '2027-05', JUNI).genug],
+  [[0, 'CHF 0.00', 'CHF 0.00'], [], '0 %', false]);
+}
+
+function mitTestshop(daten, letzter = '2027-05') {
+  zahle(daten, 'Testshop', 'Sonstiges', '10', `${plusMonate(letzter, -13)}-04`);
+  zahle(daten, 'TESTSHOP', 'Sonstiges', '20', `${plusMonate(letzter, -2)}-09`);
+  zahle(daten, 'Testshop', 'Sonstiges', '30', `${letzter}-18`);
+  zahle(daten, 'Testshop', 'Gesundheit', '5', `${letzter}-19`);
+  return daten;
+}
+
+async function pruefeAssistentZuordnen() {
+  const jeKategorie = (d) => ['Sonstiges', 'Shopping', 'Gesundheit'].map((k) => formatBetrag(
+    aktive(d.buchungen).filter((b) => b.kategorie === k).reduce((bisher, b) => bisher + b.betrag, 0)));
+  const { a, b, basis } = zweiGeraete((d) => {
+    mitTestshop(d);
+    bezahleRechnung(d, rechnung(d, '7', '2027-05-02', 'keine', 'Testshop').id, '2027-05-02', werk);
+  });
+  const offen = nichtZugeordnete(a, '2027-05');
+  gleich('Zuordnen: Zwölf Monate, Anteil mit und Händler ohne Ausgaben aus Rechnungen',
+    [offen.betrag, offen.gesamt, offen.anteil, offen.haendler.map((h) => [h.name, h.betrag, h.buchungen.length])],
+    [5700, 6200, '91.9 %', [['Testshop', 5000, 2]]]);
+  gleich('Zuordnen: Die Rückfrage nennt alle Monate', pruefeUmordnen(a, 'testshop'), { anzahl: 3, sperrtAuszug: false });
+  await abgelehnt('Zuordnen: Sonstiges ist kein Ziel', () => ordneUm(a, 'testshop', 'Sonstiges', um('09:00')), EingabeFehler);
+  ordneUm(a, 'testshop', 'Shopping', um('09:00'));
+  const { daten } = vereine('Zuordnen', a, b, basis);
+  gleich('Zuordnen: Auch auf dem zweiten Gerät, anders Zugeordnetes und Rechnungen bleiben',
+    jeKategorie(daten), ['CHF 7.00', 'CHF 60.00', 'CHF 5.00']);
+  const neuer = [feste('01.06.2027', `${KARTE}Testshop 4321`, 'T0001', '9.00', '', '100.00')];
+  const { gruppen } = liesEin(daten, neuer);
+  gleich('Zuordnen: Ein neuer Auszug schlägt Shopping ohne «bitte prüfen» vor',
+    gruppen.map((g) => [g.kategorie, g.pruefen, g.unsicher]), [['Shopping', false, false]]);
+
+  const ausAuszug = leereDaten(ZEIT);
+  liesEin(ausAuszug, neuer);
+  gleich('Zuordnen: Hinweis, wenn Buchungen aus dem letzten Auszug dabei sind',
+    [letzterAuszug(ausAuszug).gesperrt, pruefeUmordnen(ausAuszug, 'testshop').sperrtAuszug], [false, true]);
+  ordneUm(ausAuszug, 'testshop', 'Umbuchungen', um('11:00'));
+  gleich('Zuordnen: Danach lässt er sich nicht mehr als Ganzes zurücknehmen',
+    [letzterAuszug(ausAuszug).gesperrt, auswertung(pruefeDaten(ausAuszug), '2027-06', 'kategorie').gesamt], [true, 0]);
+}
+
+// Die App rechnet mit dem echten Datum, darum liegen diese Daten vor dem heutigen Tag.
+function heuteHier() {
+  const jetzt = new Date();
+  return new Date(jetzt.getTime() - jetzt.getTimezoneOffset() * 60000).toISOString().slice(0, 10);
+}
+
+async function pruefeAppMitAssistent() {
+  const letzter = plusMonate(monatVon(heuteHier()), -1);
+  const boese = '<img src=x onerror=alert(1)>';
+  const daten = mitTestshop(beispielA(letzter), letzter);
+  zahle(daten, boese, 'Sonstiges', '1', `${letzter}-02`);
+  const github = neuesTestGithub();
+  await mitApp(github, { daten, zugang: testZugang(true), basis: daten }, async (app) => {
+    const iv = async () => String((await app.speicher.lies()).iv);
+    github.datei = await schreibeSicherung(app.tresor, daten);
+    await app.speicher.schreibe(null, (await app.speicher.lies()).iv, { zugang: await verschluessle(app.tresor, testZugang(false)) });
+    app.sperre();
+    await app.entsperre();
+    await warteBis('Abgleich', () => app.text().includes('Abgeglichen um'));
+    const [ivVorher, anfragen] = [await iv(), github.anfragen];
+
+    const { inhalt } = app;
+    app.klicke('Übersicht');
+    gleich('App: Die Übersicht zeigt das teurere Abo',
+      app.absaetze().filter((p) => p.includes('teurer geworden')).length, 1);
+    app.klicke('Zum Assistenten');
+    gleich('App: Vier Abschnitte von oben nach unten', [...inhalt.querySelectorAll('h2')].map((h) => h.textContent),
+      ['Das fällt auf', 'Kommt immer wieder', 'Verlauf', 'Noch nicht zugeordnet']);
+    [...inhalt.querySelectorAll('button.buchung')].find((k) => k.textContent.startsWith(formatMonat(letzter))).click();
+    gleich('App: Antippen im Verlauf öffnet die Auswertung dieses Monats',
+      app.absaetze().some((p) => p.startsWith(`Ausgaben im ${formatMonat(letzter)}: `)), true);
+    app.klicke('Jahr');
+    gleich('App: Auswertung des Jahres', app.absaetze().some((p) => p.startsWith(`Ausgaben im Jahr ${letzter.slice(0, 4)}: `)), true);
+    app.klicke('Assistent');
+    // Wegen der älteren Ausgabe bei Testshop zählen hier vier Monate zum Durchschnitt.
+    gleich('App: Beide Zahlen stehen da, der Händlername ist nur Text',
+      [app.text().includes('Lebensmittel: CHF 480.00, im Schnitt CHF 290.00'), app.text().includes(boese),
+        inhalt.querySelectorAll('img').length], [true, true, 0]);
+    const aufklappbare = [...inhalt.querySelectorAll('details')];
+    for (const d of aufklappbare) d.open = true;
+    await warteBis('Aufklappen', () => aufklappbare.every((d) => d.children.length > 1));
+    gleich('App: Jeder Betrag führt zu den Buchungen', aufklappbare.every((d) => d.querySelector('button.buchung')), true);
+
+    const rahmen = inhalt.parentElement;
+    rahmen.hidden = false;
+    rahmen.style.width = '375px';
+    const oben = ['Liste', 'Auswertung', 'Assistent'].map((text) => app.finde(text).getBoundingClientRect().top);
+    gleich('App: Bei 375 Pixeln läuft nichts hinaus, die drei Ansichten stehen nebeneinander',
+      [inhalt.scrollWidth <= inhalt.clientWidth, new Set(oben).size], [true, 1]);
+    rahmen.hidden = true;
+    await warte(3500);
+    gleich('App: Ansehen speichert nichts und löst keinen Abgleich aus',
+      [await iv() === ivVorher, github.anfragen - anfragen], [true, 0]);
+
+    const frageShopping = () => {
+      const karte = [...inhalt.querySelectorAll('.karte')]
+        .find((k) => k.querySelector('select') && k.textContent.startsWith('Testshop'));
+      karte.querySelector('select').value = 'Shopping';
+      [...karte.querySelectorAll('button')].find((k) => k.textContent === 'Zuordnen').click();
+    };
+    frageShopping();
+    gleich('App: Die Rückfrage nennt die Anzahl', app.dialog.textContent.includes('3 Ausgaben von Testshop'), true);
+    app.klicke('Abbrechen');
+    gleich('App: Abbrechen ändert nichts', await iv() === ivVorher, true);
+    frageShopping();
+    app.bestaetige();
+    await app.dialogZu();
+    const gespeichert = async () => entschluessle(app.tresor, await app.speicher.lies());
+    gleich('App: Zuordnen speichert alles auf einmal',
+      (await gespeichert()).buchungen.filter((b) => b.kategorie === 'Shopping').length, 3);
+
+    app.klicke('Als Rechnung erfassen');
+    gleich('App: Dieselbe Rückfrage wie nach dem Einlesen',
+      app.dialog.querySelector('h2').textContent, 'Monatliche Rechnung anlegen?');
+    app.bestaetige();
+    await app.dialogZu();
+    const [angelegt] = (await gespeichert()).rechnungen;
+    gleich('App: Die Rechnung ersetzt die erkannte Zahlung',
+      [angelegt.empfaenger, angelegt.betrag, angelegt.wiederholung, app.text().includes('aus Rechnung, fällig'),
+        app.text().includes('Total CHF 18’700.80 im Jahr')], ['Muster Immobilien', 150000, 'monatlich', true, true]);
+
+    app.sperre();
+    gleich('App: Sperren leert den Assistenten', app.text(), '');
+    await app.entsperre();
+    app.klicke('Buchungen');
+    gleich('App: Danach beginnt es wieder mit der Liste', app.finde('Liste').getAttribute('aria-pressed'), 'true');
+  });
+}
+
+async function pruefeAppMitVielenUndOhneBuchungen() {
+  const viele = leereDaten(ZEIT);
+  const kategorien = ['Sonstiges', 'Lebensmittel', 'Freizeit', 'Shopping'];
+  for (let i = 0; i < 5000; i += 1) {
+    zahle(viele, `Test ${i % 211}`, kategorien[i % 4], String(1 + (i % 97)), plusTage(heuteHier(), -(i % 720)));
+  }
+  await mitApp(neuesTestGithub(), { daten: viele, zugang: testZugang(true), basis: viele }, async (app) => {
+    app.klicke('Buchungen');
+    const { inhalt } = app;
+    inhalt.parentElement.hidden = false;
+    const beginn = performance.now();
+    app.klicke('Assistent');
+    const hoehe = inhalt.offsetHeight;
+    const dauer = Math.round(performance.now() - beginn);
+    inhalt.parentElement.hidden = true;
+    zeile('App: Assistent mit 5’000 Buchungen', hoehe > 0 && dauer <= 1000, 'höchstens 1000 ms', `${dauer} ms`);
+  });
+  const leere = leereDaten(ZEIT);
+  await mitApp(neuesTestGithub(), { daten: leere, zugang: testZugang(true), basis: leere }, async (app) => {
+    app.klicke('Buchungen');
+    app.klicke('Assistent');
+    gleich('App: Ohne Buchungen steht in jedem Abschnitt ein Satz',
+      [app.absaetze().filter((p) => p === 'Hier fehlen noch Buchungen.').length, app.text().includes('NaN')], [4, false]);
+  });
+}
+
 async function pruefeAlles() {
   const gesamt = document.getElementById('gesamt');
   gesamt.textContent = 'Prüfung läuft …';
@@ -1617,6 +1912,8 @@ async function pruefeAlles() {
     pruefeAbgleichFehler, pruefeSicherungUndAbgleich, pruefeDialog, pruefeAnzeige,
     pruefeAppMitPause, pruefeAppMitKonflikt, pruefeAuszugLesen, pruefeAuszugUebernehmen,
     pruefeAuszugErkennen, pruefeAuszugAbgleich, pruefeAuszugZuruecknehmen, pruefeAppMitAuszug,
+    pruefeAssistentVergleich, pruefeAssistentRegelmaessig, pruefeAssistentZuordnen,
+    pruefeAppMitAssistent, pruefeAppMitVielenUndOhneBuchungen,
   ]) {
     try {
       await pruefung();

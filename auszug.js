@@ -1,4 +1,4 @@
-// Zahlzeit-Fassung 4
+// Zahlzeit-Fassung 5
 // Liest einen Kontoauszug der ZKB (CSV) und wertet ihn aus.
 // Reine Funktionen wie in «rechnen.js»: Text, Daten, Zeitpunkt und neue IDs werden übergeben.
 // Fehlermeldungen nennen nur die Zeile und die Art des Fehlers, nie den Inhalt.
@@ -114,9 +114,14 @@ function ohneNummern(text) {
 }
 
 // Ein Name, der nur aus Ziffern besteht, bleibt ganz.
-function ohneEndnummern(name) {
+export function ohneEndnummern(name) {
   const kurz = name.replace(ENDNUMMERN, '');
   return /\D/.test(kurz) ? kurz : name;
+}
+
+// Früher eingelesene Namen können noch Nummern am Ende haben.
+export function haendlerVon(buchung) {
+  return buchung.id.startsWith(AUS_AUSZUG) ? ohneEndnummern(buchung.haendler) : buchung.haendler;
 }
 
 function deuteText(roh) {
@@ -136,7 +141,7 @@ function deuteText(roh) {
 
 // Schreibweisen gelten nur als gleich, wenn sie sich bloss in Gross- und Kleinschreibung,
 // Leerzeichen oder Satzzeichen unterscheiden.
-function schluesselVon(name) {
+export function schluesselVon(name) {
   const klein = name.normalize('NFC').toLowerCase();
   return klein.replace(/[^\p{L}\p{N}]+/gu, '') || klein;
 }
@@ -450,15 +455,24 @@ export function loescheZuordnung(daten, id, werk) {
 
 // ---------- Wiederkehrendes ----------
 
+export function istBargeldOderUmbuchung(buchung) {
+  return [buchung.haendler, buchung.kategorie].some((t) => [BARGELDBEZUG, UMBUCHUNG].includes(t));
+}
+
+// Der nächste Termin ab heute nach einer Zahlung am «datum».
+export function naechsteFaelligkeit(datum, wiederholung, heute) {
+  let nummer = 1;
+  while (faelligkeit(datum, wiederholung, nummer) < heute) nummer += 1;
+  return faelligkeit(datum, wiederholung, nummer);
+}
+
 // Ausgaben, die in mindestens drei Monaten hintereinander gleich vorkommen, zuletzt im letzten
 // oder vorletzten Monat des Auszugs. «faellig» ist der nächste Termin ab heute.
 export function findeWiederkehrende(daten, bis, heute) {
   const gruppen = new Map();
   for (const b of aktive(daten.buchungen)) {
-    if (b.art !== 'ausgabe' || b.rechnungId || [b.haendler, b.kategorie].some((t) => [BARGELDBEZUG, UMBUCHUNG].includes(t))) continue;
-    // Früher eingelesene Namen können noch Nummern am Ende haben.
-    const name = b.id.startsWith(AUS_AUSZUG) ? ohneEndnummern(b.haendler) : b.haendler;
-    const schluessel = `${b.betrag}/${schluesselVon(name)}`;
+    if (b.art !== 'ausgabe' || b.rechnungId || istBargeldOderUmbuchung(b)) continue;
+    const schluessel = `${b.betrag}/${schluesselVon(haendlerVon(b))}`;
     if (!gruppen.has(schluessel)) gruppen.set(schluessel, []);
     gruppen.get(schluessel).push(b);
   }
@@ -470,10 +484,8 @@ export function findeWiederkehrende(daten, bis, heute) {
     if (![-1, -2].every((n) => monate.has(plusMonate(letzter, n)))) return [];
     if (letzter < plusMonate(monatVon(bis), -1)) return [];
     if (reihen.some((r) => r.betrag === betrag || aehnlich(r.empfaenger, haendler))) return [];
-    let nummer = 1;
-    while (faelligkeit(datum, 'monatlich', nummer) < heute) nummer += 1;
     return [{
-      empfaenger: haendler, betrag, faellig: faelligkeit(datum, 'monatlich', nummer),
+      empfaenger: haendler, betrag, faellig: naechsteFaelligkeit(datum, 'monatlich', heute),
       kategorie: AUSGABEKATEGORIEN.includes(kategorie) ? kategorie : 'Sonstiges',
     }];
   }).sort((a, b) => b.betrag - a.betrag);

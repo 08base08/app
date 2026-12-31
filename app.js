@@ -1,4 +1,4 @@
-// Zahlzeit-Fassung 4
+// Zahlzeit-Fassung 5
 // Anzeige, Eingaben und Sperren von Zahlzeit.
 // Eingaben des Benutzers gelangen nur als Text auf die Seite, siehe «el».
 
@@ -19,8 +19,11 @@ import { KonfliktFehler, ZugangFehler, neueWarteschlange, neuerSpeicher } from '
 import { gemeinsam, gleicherBestand } from './zusammenfuehren.js';
 import {
   NEU, WEGLASSEN, findeWiederkehrende, leseAuszug, letzterAuszug, loescheZuordnung, neueWahl,
-  nimmAuszugZurueck, uebernehmeAuszug,
+  nimmAuszugZurueck, ohneEndnummern, schluesselVon, uebernehmeAuszug,
 } from './auszug.js';
+import {
+  ZIELKATEGORIEN, findeRegelmaessige, nichtZugeordnete, ordneUm, pruefeUmordnen, vergleiche, verlauf,
+} from './assistent.js';
 import {
   AbgleichFehler, gleicheAb, leseZugang, neuesGithub, oeffneOnline, waehleStand,
 } from './abgleich.js';
@@ -54,7 +57,7 @@ function leereZustand() {
     zugang: null, zugangIv: null, basis: null, einrichtung: null,
     abbruch: null, seit: 0, um: null, abgleichFehler: null, hinweise: [],
     bereich: 'uebersicht', monat: monatVon(heute()), tag: null,
-    filter: 'offen', ansicht: 'liste', gruppe: 'kategorie', suche: '',
+    filter: 'offen', ansicht: 'liste', zeitraum: 'monat', gruppe: 'kategorie', suche: '',
     // Kontoauszug in der Vorschau und was beim letzten Übernehmen herauskam.
     einlesen: null, ergebnis: null,
   });
@@ -133,6 +136,15 @@ function balken(verbraucht, grenze, zuviel = false) {
 
 function leer(text) {
   return el('p', { klasse: 'leise' }, text);
+}
+
+// «fuelle» ergibt den Inhalt. Er entsteht erst beim Aufklappen, sonst wird ein Jahr zu träge.
+function aufklappbar(kopf, fuelle, klasse = 'karte') {
+  const bereich = el('details', { klasse }, el('summary', {}, ...kopf));
+  bereich.addEventListener('toggle', () => {
+    if (bereich.open && bereich.children.length === 1) bereich.append(...fuelle());
+  });
+  return bereich;
 }
 
 function melde(text) {
@@ -997,6 +1009,7 @@ function zeichneUebersicht() {
   const pflichten = verpflichtungen(daten, monat, tag);
   const letzte = buchungenImMonat(daten, monat).slice(0, 5);
   const fehlbetrag = stand.ueberschuss < 0;
+  const hinweise = auffaelligeTexte(vergleiche(daten, monat, tag), findeRegelmaessige(daten, tag)).slice(0, 3);
   return [
     el('h1', {}, 'Übersicht'),
     el('div', { klasse: 'kacheln' },
@@ -1016,6 +1029,11 @@ function zeichneUebersicht() {
         stand.anzahlUeberfaellig ? 'gefahr' : ''),
       knopf(`${stand.anzahlBaldFaellig} in den nächsten 7 Tagen fällig`,
         () => geheZu({ bereich: 'rechnungen', filter: 'offen', monat: monatVon(tag) }))),
+    ...(hinweise.length ? [el('section', { klasse: 'karte stapel' },
+      el('h2', {}, 'Das fällt auf'),
+      ...hinweise.map(({ text }) => el('p', { klasse: 'notiz' }, text)),
+      el('div', { klasse: 'knoepfe' },
+        knopf('Zum Assistenten', () => geheZu({ bereich: 'buchungen', ansicht: 'assistent' }))))] : []),
     el('div', { klasse: 'spalten' },
       el('section', { klasse: 'stapel' },
         el('h2', {}, 'Bevorstehende Verpflichtungen'),
@@ -1194,6 +1212,7 @@ function oeffneBuchung(buchung) {
 
 function zeichneBuchungen() {
   const { ansicht } = zustand;
+  const ansichten = { liste: zeichneBuchungsListe, auswertung: zeichneAuswertung, assistent: zeichneAssistent };
   return [
     el('div', { klasse: 'zeile' },
       el('h1', {}, 'Buchungen'),
@@ -1201,9 +1220,9 @@ function zeichneBuchungen() {
         knopf('Buchung erfassen', () => bearbeiteBuchung(null), 'haupt'),
         knopf('Kontoauszug einlesen', waehleAuszug))),
     ...(zustand.ergebnis ? [zeichneErgebnisDesAuszugs(zustand.ergebnis)] : []),
-    umschalter('Ansicht', [['liste', 'Liste'], ['auswertung', 'Auswertung']],
+    umschalter('Ansicht', [['liste', 'Liste'], ['auswertung', 'Auswertung'], ['assistent', 'Assistent']],
       ansicht, (wert) => waehle({ ansicht: wert })),
-    ...(ansicht === 'liste' ? zeichneBuchungsListe() : zeichneAuswertung()),
+    ...ansichten[ansicht](),
   ];
 }
 
@@ -1228,20 +1247,174 @@ function zeichneBuchungsListe() {
 }
 
 function zeichneAuswertung() {
-  const { gesamt, gruppen } = auswertung(zustand.daten, zustand.monat, zustand.gruppe);
+  const { daten, monat, gruppe } = zustand;
+  const imJahr = zustand.zeitraum === 'jahr';
+  const jahr = monat.slice(0, 4);
+  const { gesamt, gruppen } = auswertung(daten, imJahr ? jahr : monat, gruppe);
   return [
+    umschalter('Zeitraum', [['monat', 'Monat'], ['jahr', 'Jahr']],
+      zustand.zeitraum, (wert) => waehle({ zeitraum: wert })),
     umschalter('Gruppieren nach', [['kategorie', 'Kategorien'], ['haendler', 'Händler']],
-      zustand.gruppe, (wert) => waehle({ gruppe: wert })),
-    el('p', {}, `Ausgaben im ${formatMonat(zustand.monat)}: ${formatBetrag(gesamt)}`),
-    ...(gruppen.length ? gruppen.map((g) => el('details', { klasse: 'karte' },
-      el('summary', {},
-        el('span', { klasse: 'name' }, g.name),
-        el('div', { klasse: 'zeile' },
-          el('span', { klasse: 'betrag' }, formatBetrag(g.betrag)),
-          el('span', {}, g.anteil)),
-        balken(g.betrag, gesamt)),
-      buchungsListe(g.buchungen))) : [leer('Keine Ausgaben in diesem Monat.')]),
+      gruppe, (wert) => waehle({ gruppe: wert })),
+    el('p', {}, `Ausgaben im ${imJahr ? `Jahr ${jahr}` : formatMonat(monat)}: ${formatBetrag(gesamt)}`),
+    ...(gruppen.length ? gruppen.map((g) => aufklappbar([
+      el('span', { klasse: 'name' }, g.name),
+      el('div', { klasse: 'zeile' },
+        el('span', { klasse: 'betrag' }, formatBetrag(g.betrag)),
+        el('span', {}, g.anteil)),
+      balken(g.betrag, gesamt),
+    ], () => [buchungsListe(g.buchungen)]))
+      : [leer(`Keine Ausgaben in diesem ${imJahr ? 'Jahr' : 'Monat'}.`)]),
   ];
+}
+
+// ---------- Assistent ----------
+
+const BUCHUNGEN_FEHLEN = 'Hier fehlen noch Buchungen.';
+
+const schnittText = (k, bisher) => (
+  `${k.name}: ${bisher ? 'bisher ' : ''}${formatBetrag(k.betrag)}, im Schnitt ${formatBetrag(k.schnitt)}`);
+
+// Was auffällt, als { text, fuelle }: zuerst die Kategorien, dann was teurer geworden ist.
+function auffaelligeTexte(vergleich, { teurere }) {
+  return [
+    ...vergleich.auffaellige.map((k) => ({
+      text: `${schnittText(k, vergleich.bisher)} (${formatBetrag(k.mehr)} mehr)`,
+      fuelle: () => vergleichsListen(k, vergleich.monate),
+    })),
+    ...teurere.map((t) => ({
+      text: `${t.name} ist teurer geworden: seit ${formatDatum(t.seit)} ${formatBetrag(t.neu)} statt `
+        + `${formatBetrag(t.alt)}, im Jahr ${formatBetrag(t.imJahr)} mehr`,
+      fuelle: () => [buchungsListe(t.buchungen)],
+    })),
+  ];
+}
+
+function vergleichsListen({ buchungen, fruehere }, monate) {
+  const liste = (saetze) => (saetze.length ? buchungsListe(saetze) : leer('Keine Ausgaben.'));
+  return [
+    el('h3', {}, formatMonat(zustand.monat)), liste(buchungen),
+    el('h3', {}, 'Monate im Durchschnitt'), leer(monate.map(formatMonat).join(', ')), liste(fruehere),
+  ];
+}
+
+function zeichneAssistent() {
+  const { daten, monat } = zustand;
+  const regelmaessige = findeRegelmaessige(daten, heute());
+  const abschnitt = (titel, inhalt) => el('section', { klasse: 'stapel' }, el('h2', {}, titel), ...inhalt);
+  return [
+    abschnitt('Das fällt auf', zeichneAuffaelliges(vergleiche(daten, monat, heute()), regelmaessige)),
+    abschnitt('Kommt immer wieder', zeichneRegelmaessige(regelmaessige)),
+    abschnitt('Verlauf', zeichneVerlauf(verlauf(daten, monat))),
+    abschnitt('Noch nicht zugeordnet', zeichneNichtZugeordnete(nichtZugeordnete(daten, monat))),
+  ];
+}
+
+function zeichneAuffaelliges(vergleich, regelmaessige) {
+  if (!aktive(zustand.daten.buchungen).length) return [leer(BUCHUNGEN_FEHLEN)];
+  const { genug, gesamt, bisher, monate } = vergleich;
+  const auffaellige = auffaelligeTexte(vergleich, regelmaessige);
+  return [
+    genug ? aufklappbar([schnittText(gesamt, bisher)], () => vergleichsListen(gesamt, monate))
+      : leer('Für einen Vergleich mit dem Durchschnitt sind noch zu wenig Monate vorhanden.'),
+    ...auffaellige.map(({ text, fuelle }) => aufklappbar([el('span', { klasse: 'name' }, text)], fuelle)),
+    ...(genug && !auffaellige.length ? [leer(`Im ${formatMonat(zustand.monat)} fällt nichts auf.`)] : []),
+  ];
+}
+
+function zeichneRegelmaessige({ eintraege, jahr, monat }) {
+  const erklaerung = leer('Jährliche Kosten erkennt die App nur aus Rechnungen mit jährlicher Wiederholung.');
+  if (!eintraege.length) {
+    const fehlt = !aktive(zustand.daten.buchungen).length;
+    return [leer(fehlt ? BUCHUNGEN_FEHLEN : 'Noch nichts erkannt, das immer wieder kommt.'), erklaerung];
+  }
+  return [
+    el('p', {}, `Total ${formatBetrag(jahr)} im Jahr, ${formatBetrag(monat)} im Monat`),
+    leer('Stand von heute, unabhängig vom gewählten Monat.'),
+    erklaerung,
+    ...eintraege.map(zeichneRegelmaessigen),
+  ];
+}
+
+function zeichneRegelmaessigen(eintrag) {
+  const { name, kategorie, wiederholung, betrag, datum, faellig, jahr, schwankend, rechnung, buchungen } = eintrag;
+  const angaben = [kategorie, WIEDERHOLUNGEN[wiederholung].toLowerCase()];
+  if (schwankend) angaben.push('schwankend');
+  if (rechnung) angaben.push(`aus Rechnung, fällig ${formatDatum(faellig)}`);
+  return el('div', { klasse: 'karte stapel' },
+    el('div', { klasse: 'zeile' },
+      el('span', { klasse: 'name' }, name),
+      el('span', { klasse: 'betrag' }, `${formatBetrag(jahr)} im Jahr`)),
+    leer(angaben.join(' · ')),
+    el('p', {}, `${rechnung ? 'Betrag' : 'Letzter Betrag'} ${formatBetrag(betrag)}, `
+      + `${datum ? `letzte Zahlung ${formatDatum(datum)}` : 'noch keine Zahlung'}`),
+    buchungen.length ? aufklappbar([anzahlText(buchungen.length, 'Zahlung', 'Zahlungen')],
+      () => [buchungsListe(buchungen)], '') : null,
+    rechnung ? null : el('div', { klasse: 'knoepfe' }, knopf('Als Rechnung erfassen', () => frageWiederkehrende({
+      empfaenger: name, betrag, faellig, wiederholung,
+      kategorie: AUSGABEKATEGORIEN.includes(kategorie) ? kategorie : 'Sonstiges',
+    }))));
+}
+
+function zeichneVerlauf(monate) {
+  if (!monate.length) return [leer(BUCHUNGEN_FEHLEN)];
+  const hoechster = Math.max(...monate.map((m) => m.betrag));
+  return [el('ul', { klasse: 'karte' }, ...monate.map(({ monat, betrag }) => el('li', {}, el('button', {
+    type: 'button', klasse: 'buchung',
+    beiKlick: () => geheZu({ ansicht: 'auswertung', zeitraum: 'monat', monat }),
+  },
+  el('span', { klasse: 'zeile' },
+    el('span', { klasse: 'name' }, formatMonat(monat)),
+    el('span', { klasse: 'betrag' }, formatBetrag(betrag))),
+  balken(betrag, hoechster)))))];
+}
+
+function zeichneNichtZugeordnete({ gesamt, betrag, anteil, buchungen, haendler }) {
+  if (!gesamt) return [leer(BUCHUNGEN_FEHLEN)];
+  const text = `Sonstiges: ${formatBetrag(betrag)} von ${formatBetrag(gesamt)}, ${anteil} aller Ausgaben`;
+  return [
+    leer(`Zwölf Monate bis und mit ${formatMonat(zustand.monat)}`),
+    buchungen.length ? aufklappbar([text], () => [buchungsListe(buchungen)]) : el('p', {}, text),
+    ...(haendler.length ? haendler.map(zeichneNichtZugeordneten) : [leer('Hier ist kein Händler mehr zuzuordnen.')]),
+  ];
+}
+
+function zeichneNichtZugeordneten({ schluessel, name, betrag, buchungen }) {
+  const feld = auswahl([['', 'Bitte wählen'], ...alsPaare(ZIELKATEGORIEN)], '');
+  return el('div', { klasse: 'karte stapel' },
+    aufklappbar([
+      el('span', { klasse: 'name' }, name),
+      el('div', { klasse: 'zeile' },
+        el('span', { klasse: 'betrag' }, formatBetrag(betrag)),
+        el('span', {}, anzahlText(buchungen.length, 'Buchung', 'Buchungen'))),
+    ], () => [buchungsListe(buchungen)], ''),
+    beschriftet('Kategorie', feld),
+    el('div', { klasse: 'knoepfe' }, knopf('Zuordnen', () => {
+      if (feld.value) frageZuordnen(schluessel, name, feld.value);
+      else melde('Bitte zuerst eine Kategorie wählen.');
+    })));
+}
+
+function frageZuordnen(schluessel, name, kategorie) {
+  const { anzahl, sperrtAuszug } = pruefeUmordnen(zustand.daten, schluessel);
+  const texte = [
+    `${anzahlText(anzahl, 'Ausgabe', 'Ausgaben')} von ${name} aus allen Monaten: von Sonstiges zu ${kategorie}. `
+      + 'Das gilt auch für künftige Kontoauszüge.',
+  ];
+  if (kategorie === UMBUCHUNG) texte.push('Diese Beträge zählen danach nicht mehr als Ausgabe.');
+  if (sperrtAuszug) {
+    texte.push('Es sind Buchungen aus dem letzten Kontoauszug dabei. Er lässt sich danach nicht mehr als '
+      + 'Ganzes zurücknehmen.');
+  }
+  zeigeDialog({
+    titel: 'Händler zuordnen?',
+    inhalt: texte.map((text) => el('p', { klasse: 'notiz' }, text)),
+    ok: 'Zuordnen',
+    beiOk: async () => {
+      const geaendert = await aendere((daten, werk) => ordneUm(daten, schluessel, kategorie, werk));
+      melde(`${anzahlText(geaendert, 'Ausgabe', 'Ausgaben')} neu zugeordnet.`);
+    },
+  });
 }
 
 function bearbeiteBuchung(buchung) {
@@ -1558,19 +1731,23 @@ function zeichneErgebnisDesAuszugs({ stand, vorschlaege }) {
     el('div', { klasse: 'knoepfe' }, knopf('Schliessen', () => waehle({ ergebnis: null }))));
 }
 
-function frageWiederkehrende(vorschlag) {
-  const { empfaenger, betrag, faellig, kategorie } = vorschlag;
+function frageWiederkehrende({ empfaenger, betrag, faellig, kategorie, wiederholung = 'monatlich' }) {
+  const rhythmus = WIEDERHOLUNGEN[wiederholung];
   zeigeDialog({
-    titel: 'Monatliche Rechnung anlegen?',
-    inhalt: [el('p', {}, `${empfaenger}, ${formatBetrag(betrag)}, monatlich ab ${formatDatum(faellig)}.`)],
+    titel: `${rhythmus}e Rechnung anlegen?`,
+    inhalt: [el('p', {}, `${empfaenger}, ${formatBetrag(betrag)}, ${rhythmus.toLowerCase()} ab ${formatDatum(faellig)}.`)],
     ok: 'Anlegen',
     beiOk: async () => {
       await aendere((daten, werk) => speichereRechnung(daten, {
-        empfaenger, betrag: betragFuerEingabe(betrag), faellig, kategorie, notiz: '', wiederholung: 'monatlich',
+        empfaenger, betrag: betragFuerEingabe(betrag), faellig, kategorie, notiz: '', wiederholung,
       }, null, werk));
       const { ergebnis } = zustand;
       if (!ergebnis) return;
-      waehle({ ergebnis: { ...ergebnis, vorschlaege: ergebnis.vorschlaege.filter((v) => v !== vorschlag) } });
+      // Derselbe Vorschlag kann nach dem Einlesen und im Assistenten stehen.
+      const schluessel = (name) => schluesselVon(ohneEndnummern(name));
+      const vorschlaege = ergebnis.vorschlaege.filter((v) => (
+        v.betrag !== betrag || schluessel(v.empfaenger) !== schluessel(empfaenger)));
+      waehle({ ergebnis: { ...ergebnis, vorschlaege } });
     },
   });
 }

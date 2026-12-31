@@ -1,15 +1,15 @@
-// Zahlzeit-Fassung 4
+// Zahlzeit-Fassung 5
 // Hält die Programmdateien für den Betrieb ohne Internet bereit, sonst nichts: Anfragen an
 // andere Adressen gehen unverändert ins Netz und werden nie abgelegt.
 //
 // Die Fassung steht in jeder Datei. Passt sie bei einer nicht, war das Hochladen noch nicht
 // fertig: Dann gilt die neue Version nicht, und die alte bleibt vollständig in Betrieb.
 
-const FASSUNG = 4;
+const FASSUNG = 5;
 const ABLAGE = `zahlzeit-${FASSUNG}`;
 const DATEIEN = [
   'index.html', 'stil.css', 'app.js', 'rechnen.js', 'tresor.js', 'speicher.js',
-  'auszug.js', 'zusammenfuehren.js', 'abgleich.js', 'manifest.webmanifest',
+  'auszug.js', 'assistent.js', 'zusammenfuehren.js', 'abgleich.js', 'manifest.webmanifest',
 ];
 // Darf fehlen, die App läuft auch ohne.
 const FREIWILLIG = ['symbol.png'];

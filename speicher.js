@@ -1,4 +1,4 @@
-// Zahlzeit-Fassung 4
+// Zahlzeit-Fassung 5
 // Ablage des verschlüsselten Pakets in der IndexedDB. Sieht nie Klartext.
 //
 // Neben dem Paket mit den Finanzdaten gibt es weitere verschlüsselte Einträge:

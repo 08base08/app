@@ -1,4 +1,4 @@
-// Zahlzeit-Fassung 4
+// Zahlzeit-Fassung 5
 // Rechenregeln von Zahlzeit.
 // Greift nicht auf die Seite oder die Uhr zu: «heute», Zeitpunkt und neue IDs werden übergeben.
 // Beträge sind ganze Rappen, Kalenderdaten Texte wie 2027-01-31, Monate Texte wie 2027-01.
@@ -629,11 +629,12 @@ function findeFreieBuchung(daten, id) {
   return buchung;
 }
 
-const neusteZuerst = (a, b) => b.datum.localeCompare(a.datum)
+export const neusteZuerst = (a, b) => b.datum.localeCompare(a.datum)
   || b.geaendert.localeCompare(a.geaendert);
 
+// Statt eines Monats geht auch ein Jahr wie 2027.
 export function buchungenImMonat(daten, monat) {
-  return aktive(daten.buchungen).filter((b) => monatVon(b.datum) === monat).sort(neusteZuerst);
+  return aktive(daten.buchungen).filter((b) => b.datum.startsWith(`${monat}-`)).sort(neusteZuerst);
 }
 
 export function sucheBuchungen(daten, suchtext) {
@@ -644,13 +645,13 @@ export function sucheBuchungen(daten, suchtext) {
   ].some((text) => text.toLowerCase().includes(gesucht))).sort(neusteZuerst);
 }
 
-const summe = (liste) => liste.reduce((bisher, satz) => bisher + satz.betrag, 0);
+export const summe = (liste) => liste.reduce((bisher, satz) => bisher + satz.betrag, 0);
 
 function zaehlende(daten, monat, art) {
   return buchungenImMonat(daten, monat).filter((b) => b.art === art && b.kategorie !== UMBUCHUNG);
 }
 
-// Ausgaben eines Monats, gruppiert nach «kategorie» oder «haendler», grösste zuerst.
+// Ausgaben eines Monats oder Jahrs, gruppiert nach «kategorie» oder «haendler», grösste zuerst.
 export function auswertung(daten, monat, nach) {
   const ausgaben = zaehlende(daten, monat, 'ausgabe');
   const gruppen = new Map();
